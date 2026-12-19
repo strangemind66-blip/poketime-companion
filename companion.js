@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.3.1
+// @version      3.3.2
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.3.1';
+  const VERSION = '3.3.2';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -5075,17 +5075,21 @@
         if (!L) return;
         const now = Date.now(), st = this.st;
         st.since = st.since || now;
+        st.gap = Math.max(st.gap || 0, st.prev ? now - st.prev : 0); st.prev = now;
         if (st.reloading) return;
-        // Bonne santé : partie captée depuis 10 min, le cerveau décide, presque pas d'erreurs.
-        if (!st.ok && game && now - st.since > 10 * MIN && errLog.length < 5 && (BR().journal || []).length) {
+        // Bonne santé : partie captée et pilote actif depuis 2 min, le cerveau a tourné sans erreur, presque pas d'erreurs.
+        const brainOk = !S.tasks.cerveau || (!!last.cerveau && !(TASKS.cerveau.errs > 0));
+        const why = st.ok ? 'signalée' : !game ? 'partie pas encore captée' : now - st.since <= 2 * MIN ? 'moins de 2 min de fonctionnement' : errLog.length >= 5 ? errLog.length + ' erreurs depuis le chargement' : !brainOk ? 'le cerveau n\'a pas encore tourné sans erreur' : 'ok';
+        if (!st.ok && why === 'ok') {
           st.ok = true;
           try { L.healthy && L.healthy(VERSION); } catch (e) {}
           log('Companion ' + VERSION + ' en bonne santé (signalé au chargeur)');
         }
+        try { localStorage.setItem('ptCompanion.sante', JSON.stringify({ version: VERSION, pageChargee: performance.timeOrigin ? new Date(performance.timeOrigin).toISOString() : null, debut: new Date(st.since).toISOString(), dernier: new Date(now).toISOString(), plusLongTrouSec: Math.round(st.gap / 1000), erreurs: errLog.length, cache: document.visibilityState === 'hidden', etat: why, derniereErreur: errLog[0] ? errLog[0].tache + ' : ' + errLog[0].msg : null })); } catch (e) {}
         if (L.pending && L.pending !== VERSION) {
           st.wait = st.wait || now;
           const safe = !inSpecialMode() && !rivalFight() && !game.gymTrainerState?.active;
-          if (safe || now - st.wait > 30 * MIN) {
+          if ((safe || now - st.wait > 30 * MIN) && document.visibilityState !== 'hidden') {
             st.reloading = true;
             try { game.saveGame?.({ reason: 'companion_update', immediate: true }); } catch (e) {}
             try { save(); } catch (e) {}
@@ -5093,7 +5097,7 @@
             setTimeout(() => location.reload(), 3000);
             return 'Rechargement pour la version ' + L.pending;
           }
-          return 'Version ' + L.pending + ' prête : installation au prochain moment sûr (pas de combat spécial en cours)';
+          return 'Version ' + L.pending + ' prête : installation au prochain moment sûr (pas de combat spécial en cours, onglet du jeu visible)';
         }
       },
     },
@@ -5582,6 +5586,7 @@
         quetes: (g.quests || []).map((q) => ({ id: q.id, titre: q.title, desc: q.description, suivi: q.trackingKey, acceptee: q.accepted, finie: q.completed, recuperee: q.claimed, prog: q.progress + '/' + q.target, params: q.specialParams, espece: q.requiredSpecies, special: q.special, difficulte: q.difficulty })),
         objectif: 'aventure (quêtes du Prof. Chen)',
         chargeur: (() => { try { return W.__ptLoader ? W.__ptLoader.state() : 'absent (installation directe dans Violentmonkey)'; } catch (e) { return String(e); } })(),
+        sante: (() => { try { return JSON.parse(localStorage.getItem('ptCompanion.sante') || 'null'); } catch (e) { return String(e); } })(),
         cheminAventure: (() => { try { SP.t = 0; return storyPath(); } catch (e) { return String(e); } })(),
         bilan24h: (() => { try { return audit24(); } catch (e) { return String(e); } })(),
         laboMesures: LAB.meas || {},
