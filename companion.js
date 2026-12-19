@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.3.0
+// @version      3.3.1
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.3.0';
+  const VERSION = '3.3.1';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2280,6 +2280,8 @@
     return s;
   }
   const OPT = { t: 0, v: [], notes: [] };
+  // Meilleur rang disponible dans la région maison au dernier calcul fait sur place (hors détours vers une autre région).
+  const HOMEB = { t: 0, tier: null, region: null };
   // ---------- Chemin de l'aventure (objectif : quêtes du Prof. Chen) ----------
   // Pour chaque étape d'histoire en cours : état, ce qui la bloque, temps estimé. L'étape bloquante la plus longue
   // est le « chemin critique » : c'est elle qui oriente l'Auto (puissance quand une arène manque de puissance…).
@@ -2424,7 +2426,7 @@
   function setFocus(k) {
     if (!FOCUS[k]) return;
     const dur = k === 'auto' ? 0 : num(S.focusDur);
-    S.focus = k; S.focusAt = Date.now(); S.focusUntil = dur ? Date.now() + dur * MIN : 0; AFX.t = 0; save();
+    S.focus = k; S.focusAt = Date.now(); S.focusUntil = dur ? Date.now() + dur * MIN : 0; AFX.t = 0; HOMEB.t = 0; save();
     endEng('focus « ' + FOCUS[k].nom + ' »'); OPT.t = 0; last.cerveau = 0;
     log('Focus : ' + FOCUS[k].nom + (S.focusUntil ? ' pendant ' + fmtMin(num(S.focusDur)) : '') + (k === 'auto' ? '' : ' — ' + FOCUS[k].desc));
   }
@@ -2487,7 +2489,12 @@
         if (nx) add({ id: 'region:' + nx, kind: 'region', tier: 6, region: nx, z: cz, label: 'Passer en ' + nx, why: ['région ' + here + ' terminée'] });
       }
     } else {
-      add({ id: 'home:' + home, kind: 'retour', tier: 6.5, region: home, z: cz, label: 'Retour en ' + home, why: ['détour terminé, l\'histoire continue en ' + home] });
+      // Si la maison n'offrait rien de mieux que ce détour (vérifié sur place il y a moins de 15 min), le retour ne le coupe pas :
+      // sinon c'est un aller-retour toutes les 3 min (labo en Hoenn ↔ farm en Sinnoh, 19/12). Au-delà de 15 min : rang 6,5.
+      const hb = HOMEB.region === home && Date.now() - HOMEB.t < 15 * MIN ? HOMEB.tier : null;
+      const rt = hb == null ? 6.5 : Math.min(6.5, Math.max(1.05, hb + 0.05));
+      add({ id: 'home:' + home, kind: 'retour', tier: rt, region: home, z: cz, label: 'Retour en ' + home, why: ['détour terminé, l\'histoire continue en ' + home]
+        .concat(rt < 6.5 ? ['à la maison, rien de mieux que ce détour (vérifié il y a ' + fmtMin((Date.now() - HOMEB.t) / MIN) + ') : retour à la fin du détour, ou dans 15 min au plus'] : []) });
     }
     // Missions et captures (histoire, Team Rocket, classiques) : zone précise, éventuellement dans une autre région.
     for (const n of captureNeeds()) {
@@ -2554,6 +2561,10 @@
     for (const l of (BR().loops || []).filter((x) => Date.now() - x.t < 4 * 60 * MIN).slice(0, 3)) notes.push({ k: 'boucle', txt: 'Boucle évitée : « ' + l.quoi + ' » (' + l.issue + ') mis de côté ' + l.pause + ', reprise automatique ensuite' });
     applyFocus(out);
     out.sort((x, y) => y.tier - x.tier || (y.score || 0) - (x.score || 0));
+    if (!away) {
+      const hb = out.find((o) => o.kind !== 'retour' && !(o.region && o.region !== here) && regionOfZone(o.z) === here);
+      HOMEB.t = Date.now(); HOMEB.region = here; HOMEB.tier = hb ? hb.tier : 0;
+    }
     OPT.t = Date.now(); OPT.v = out; OPT.notes = notes;
     return out;
   }
@@ -2594,7 +2605,22 @@
   // L'engagement en cours est-il terminé ? (objectif atteint, plus d'actualité, impasse, budget)
   function engDone(e, opts) {
     if (e.done) return e.done;
-    const o = opts.find((x) => x.id === e.id);
+    let o = opts.find((x) => x.id === e.id);
+    if (e.kind === 'labo') {
+      // L'autre cuve, dans la même zone, prend le relais sans quitter la zone.
+      if (!o) {
+        o = opts.find((x) => x.kind === 'labo' && x.z === e.z) || null;
+        if (o) { e.id = o.id; e.label = o.label; e.sig = o.sig ? o.sig() : ''; e.sigAt = Date.now(); }
+      }
+      if (o) e.gone = 0;
+      else {
+        // Cuve vide ou pleine : la tâche Labo l'extrait et la relance (toutes les 30 s). On garde la zone 2 min au plus.
+        const st = game.specialIncubatorState;
+        const relance = !!st?.unlocked && ['shadow', 'chromatic'].some((v) => !st[v] || num(st[v].progress) >= 100);
+        // Une fois la grâce commencée, elle tient même si la cuve vient d'être relancée (la liste d'options a 20 s de cache).
+        if ((relance || e.gone) && Date.now() - (e.gone || (e.gone = Date.now())) < 2 * MIN) return null;
+      }
+    }
     if (!o) return 'objectif atteint ou plus d\'actualité';
     if (o.sig) {
       const s = o.sig(), now = Date.now();
