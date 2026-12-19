@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.3.2
+// @version      3.3.3
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.3.2';
+  const VERSION = '3.3.3';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2252,10 +2252,15 @@
   }
   const labDustFree = () => num(game.essenceDust) - num(S.dustReserve);
   // Travail de capture en cours : la cuve (ou le préchauffage) la plus avancée dont la famille se capture quelque part.
+  // Objectif d'une cuve : 75 % au niveau 5 pour une famille déjà mutée, sinon 100 %.
+  function labGoal(st, vat) {
+    const j = st && st[vat], tpl = j && labFind(j.creatureUid);
+    if (!tpl) return 100;
+    return labLevel(num(st.completedExperiments)) >= 5 && (st.mutatedFamilies || []).includes(labFam(tpl.name)) ? 75 : 100;
+  }
   function labWork() {
     const st = game.specialIncubatorState;
     if (!st?.unlocked || !S.tasks.genetics) return null;
-    const level = labLevel(num(st.completedExperiments));
     let best = null;
     for (const vat of ['shadow', 'chromatic']) {
       const j = st[vat];
@@ -2263,7 +2268,7 @@
       const tpl = labFind(j.creatureUid);
       if (!tpl) continue;
       const fam = labFam(tpl.name);
-      const goal = level >= 5 && (st.mutatedFamilies || []).includes(fam) ? 75 : 100;
+      const goal = labGoal(st, vat);
       if (num(j.progress) >= goal) continue;
       const fr = labFamRate(fam);
       if (!fr.rate || fr.z == null) continue;
@@ -2605,7 +2610,7 @@
   // L'engagement en cours est-il terminé ? (objectif atteint, plus d'actualité, impasse, budget)
   function engDone(e, opts) {
     if (e.done) return e.done;
-    let o = opts.find((x) => x.id === e.id);
+    let o = opts.find((x) => x.id === e.id && (e.kind !== 'labo' || x.z === e.z));
     if (e.kind === 'labo') {
       // L'autre cuve, dans la même zone, prend le relais sans quitter la zone.
       if (!o) {
@@ -2614,9 +2619,9 @@
       }
       if (o) e.gone = 0;
       else {
-        // Cuve vide ou pleine : la tâche Labo l'extrait et la relance (toutes les 30 s). On garde la zone 2 min au plus.
+        // Cuve vide ou à son objectif (75 % ou 100 %) : la tâche Labo l'extrait et la relance (toutes les 30 s). On garde la zone 2 min au plus.
         const st = game.specialIncubatorState;
-        const relance = !!st?.unlocked && ['shadow', 'chromatic'].some((v) => !st[v] || num(st[v].progress) >= 100);
+        const relance = !!st?.unlocked && ['shadow', 'chromatic'].some((v) => !st[v] || num(st[v].progress) >= labGoal(st, v));
         // Une fois la grâce commencée, elle tient même si la cuve vient d'être relancée (la liste d'options a 20 s de cache).
         if ((relance || e.gone) && Date.now() - (e.gone || (e.gone = Date.now())) < 2 * MIN) return null;
       }
