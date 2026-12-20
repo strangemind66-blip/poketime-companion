@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.1
+// @version      3.4.2
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.1';
+  const VERSION = '3.4.2';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -1969,7 +1969,8 @@
     L.last = { at: Date.now(), won, frac: won ? 1 : AM.frac, reached: AM.maxIdx + 1, n: AM.n, O: AM.O, D: AM.D, stale: AM.stale, opp: AM.opp && AM.opp.name, min: (Date.now() - AM.at) / MIN,
       ours: AM.ours, equipe: AM.team, duel: AM.duel, hpT: AM.total, Ob: AM.Ob, Db: AM.Db, bh: AM.bh };
     // Recalage amorti : moyenne géométrique avec le précédent, plancher ×0,2 (une défaite malchanceuse ne bloque plus l'arène).
-    if (!won && fl(L.lastPred) > 0) { const rr = Math.min(1, Math.max(0.05, fl(AM.frac) / fl(L.lastPred))); L.calib = Math.max(0.2, Math.min(1, Math.sqrt((fl(L.calib) || 1) * rr))); }
+    const sameLead = !L.best || !(L.best.uids || []).length || String((AM.uids || [])[0]) === String(L.best.uids[0]);
+    if (!won && fl(L.lastPred) > 0 && sameLead) { const rr = Math.min(1, Math.max(0.05, fl(AM.frac) / fl(L.lastPred))); L.calib = Math.max(0.2, Math.min(1, Math.sqrt((fl(L.calib) || 1) * rr))); }
     if (won) L.calib = 1;
     L.lastPred = 0;
     L.hist = (L.hist || []).concat([{ ours: !!AM.ours, at: Date.now(), won, uids: AM.uids || [], killer: won ? null : (AM.stale?.name || (AM.opp && AM.opp.name) || null), reached: AM.maxIdx + 1, frac: L.last.frac, stale: !!AM.stale }]).slice(-8);
@@ -2106,6 +2107,8 @@
   function arenaForecast(id) {
     const L = BR().arena[id];
     if (!L || !L.last || L.last.won) return { ready: true, ratio: null, note: 'premier essai' };
+    // 3.4.2 : un recalage obtenu avec une autre tête d'équipe que celle du meilleur essai ne compte pas (effacé une fois).
+    if (!L.m342) { L.m342 = 1; const hl = (L.hist || [])[(L.hist || []).length - 1], b0 = bestRef(L); if (b0 && hl && (hl.uids || [])[0] !== (b0.uids || [])[0]) delete L.calib; }
     const bb = bestRef(L), x = bb && fl(bb.frac) >= 0.3 && fl(bb.frac) > fl(L.last.frac) ? bb : L.last, gO = x.Ob ? offBase() / Math.max(1, x.Ob) : offIdx() / Math.max(1, x.O), gD = x.Db ? defBase() / Math.max(1, x.Db) : defIdx() / Math.max(1, x.D);
     if (!x.won && x.ours) {
       const nt = retryWithNewTeam(id);
@@ -2204,6 +2207,25 @@
   const labLevel = (n) => { const i = LAB_LV.findIndex((x) => (n || 0) < x); return i === -1 ? LAB_LV.length : i; };
   const labFam = (name) => { try { return W.POKETIME?.getShardKey?.(name) || name; } catch (e) { return name; } };
   const labFind = (uid) => [...(game.storage || []), ...(game.playerTeam || []), ...(game.pension || [])].find((c) => c && String(c.uid) === String(uid)) || null;
+  // Pokémon modèle d'une cuve ou d'un préchauffage (le faire évoluer le ferait disparaître et bloquerait la cuve).
+  const labBusyUid = (uid) => {
+    const st = game.specialIncubatorState;
+    if (!st || uid == null) return false;
+    const u = String(uid);
+    return [st.shadow?.creatureUid, st.chromatic?.creatureUid, ...(st.preheats || []).map((p) => p && p.creatureUid)].some((x) => x != null && String(x) === u);
+  };
+  // Expérience qui compte pour l'aventure : nouvelle espèce obscure, demandée par une quête, ou premier chromatique d'une espèce de l'équipe/pension.
+  function labValuable(vat, name) {
+    if (!name) return false;
+    let shadow = false, shiny = false;
+    for (const e of Object.values(game.pokedex || {})) if (e && e.name === name) { if (e.hasShadow || num(e.shadowCount) > 0) shadow = true; if (e.hasShiny || num(e.shinyCount) > 0) shiny = true; }
+    if (vat === 'shadow' && !shadow) return true;
+    try { if (labQuestValue(name, vat) > 0) return true; } catch (e) {}
+    if (vat === 'chromatic' && !shiny) return [...(game.playerTeam || []), ...(game.pension || [])].some((c) => c && c.name === name);
+    return false;
+  }
+  // Prix du vœu en attente à la boutique de poussière (Patch, Prisme, Pilule) : les expériences sans valeur le laissent de côté.
+  const dustWishCost = () => num(TASKS.dustShop?.st?.wishCost);
   const labLog = (t) => { LAB.last = [{ t: Date.now(), txt: t }, ...LAB.last].slice(0, 30); };
   // Fonctions du module du laboratoire (catalyse, ADN, préchauffage) : reconnues à leur code, quel que soit le build.
   async function labFns() {
@@ -2311,7 +2333,9 @@
       const qv = labQuestValue(c.name, vat);
       if (qv) { value += qv; why.push('demandé par une quête'); }
       why.push(cat + ' % par les éclats, reste ' + rest + ' % ≈ ' + fmtMin(hours * 60) + (fr.z != null ? ' (captures en zone ' + fr.z + ')' : ''));
-      out.push({ idx: i, uid: String(c.uid), name: c.name, fam, rar, cost, goal, cat, rate: fr.rate, zone: fr.z, hours, value, score: value / (0.25 + hours) / (1 + cost / 1500), why });
+      const valuable = (vat === 'shadow' ? !dexShadow.has(c.name) : (!dexShiny.has(c.name) && teamNames.has(c.name))) || qv > 0;
+      if (!valuable) why.push('faible valeur pour l\'aventure : pas de détour, poussière laissée au vœu de la boutique');
+      out.push({ idx: i, uid: String(c.uid), name: c.name, fam, rar, cost, goal, cat, rate: fr.rate, zone: fr.z, hours, value, valuable, score: value / (0.25 + hours) / (1 + cost / 1500), why });
     });
     return out.sort((a, b) => b.score - a.score);
   }
@@ -2337,8 +2361,8 @@
       if (num(j.progress) >= goal) continue;
       const fr = labFamRate(fam);
       if (!fr.rate || fr.z == null) continue;
-      const w = { vat, fam, name: tpl.name, z: fr.z, rate: fr.rate, prog: num(j.progress), goal };
-      if (!best || w.prog > best.prog) best = w;
+      const w = { vat, fam, name: tpl.name, z: fr.z, rate: fr.rate, prog: num(j.progress), goal, valuable: labValuable(vat, tpl.name) };
+      if (!best || (w.valuable && !best.valuable) || (w.valuable === best.valuable && w.prog > best.prog)) best = w;
     }
     return best;
   }
@@ -2593,9 +2617,11 @@
       if (lw && !(away && regionOfZone(lw.z) !== here && !(hbL != null && hbL < 2.4))) {
         const reg = regionOfZone(lw.z);
         const st = game.specialIncubatorState;
-        add({ id: 'labo:' + lw.vat, kind: 'labo', tier: 2.4, score: 0, z: lw.z, region: reg && reg !== here ? reg : null,
+        add({ id: 'labo:' + lw.vat, kind: 'labo', tier: lw.valuable ? 2.4 : 0.9, score: 0, z: lw.z, region: reg && reg !== here ? reg : null,
           label: 'Labo génétique : famille ' + pkName(lw.fam) + ' (cuve ' + LAB_NOM[lw.vat] + ' ' + lw.prog + '/' + lw.goal + ' %) — zone ' + lw.z,
-          why: ['chaque capture d\'un membre de la famille fait avancer la cuve (≈ ' + Math.round(lw.rate) + ' captures/h ici, reste ≈ ' + fmtMin((lw.goal - lw.prog) / lw.rate * 60) + ')', 'passe avant le farm, après l\'histoire et les quêtes'],
+          why: ['chaque capture d\'un membre de la famille fait avancer la cuve (≈ ' + Math.round(lw.rate) + ' captures/h ici, reste ≈ ' + fmtMin((lw.goal - lw.prog) / lw.rate * 60) + ')',
+            lw.valuable ? 'expérience qui compte (nouvelle espèce obscure, quête ou premier chromatique d\'un membre) : passe avant le farm, après l\'histoire et les quêtes'
+              : 'expérience de faible valeur (fusion d\'une espèce déjà obtenue) : seulement si on passe par là, le farm à la maison rapporte plus'],
           sig: () => String(st?.[lw.vat]?.progress), patience: 15 });
       }
     } catch (er) {}
@@ -2786,7 +2812,13 @@
     }
     autoSwitchHold(false);
     try { const bo = TASKS.boosts?.fireAll?.(); if (bo) log('Boosts pour l\'arène : ' + bo); } catch (er) {}
-    strongestFirst();
+    // Équipe du meilleur essai : même Pokémon en tête que ce jour-là (le modèle de match-up ne sait pas départager ici).
+    {
+      const bb = bestTeam(a.id) ? bestRef(BR().arena?.[a.id]) : null, lead = bb && (bb.uids || [])[0];
+      const li = lead ? (game.playerTeam || []).findIndex((c) => c && String(c.uid) === String(lead)) : -1;
+      if (li > 0 && fn('reorderTeam')) { try { game.reorderTeam(li, 0); } catch (er) {} }
+      else if (li < 0) strongestFirst();
+    }
     const r = call('startArena', a.id, a.zone ?? undefined);
     if (r === false || !game.arenaState?.active) { e.done = 'refusée par le jeu'; block('q:' + e.id, 2, 10); return 'Arène ' + a.id + ' refusée par le jeu'; }
     e.launched = true;
@@ -3628,7 +3660,8 @@
               if (money() < d0) out.push(w[2] + ' : ' + c + ' poussière'); else block('dust:' + w[0], 30, 240);
             } else keep += c;
             this.st.wish = w[2] + ' — ' + Math.floor(money()) + '/' + c;
-          } else this.st.wish = '';
+            this.st.wishCost = c;
+          } else { this.st.wish = ''; this.st.wishCost = 0; }
         }
         // 3) Auto-Clic des couveuses (accélère tous les œufs, sans clic manuel).
         const u = game.upgrades?.incubatorAutoClick;
@@ -4040,7 +4073,7 @@
           if (loc === 'team') this.st.kept = {};
           for (let i = list().length - 1; i >= 0; i--) {
             const c = list()[i];
-            if (!c || blocked('evo:' + c.uid)) continue;
+            if (!c || blocked('evo:' + c.uid) || labBusyUid(c.uid)) continue; // modèle d'une cuve ou d'un préchauffage : on n'y touche pas
             let opts = [];
             try { opts = call('getAvailableEvolutionOptions', c) || []; } catch (e) {}
             // Sans objet d'abord ; objet seulement s'il est déjà dans le sac (jamais acheté pour ça).
@@ -5054,20 +5087,20 @@
               let rar = tpl.rarity || 'common';
               try { rar = game.getPokemonBaseDefinition?.(tpl.name)?.rarity || rar; } catch (e) {}
               const cost = LAB_COST[rar] ?? 100;
-              if (labDustFree() >= cost) {
+              if (labDustFree() - (labValuable(vat, tpl.name) ? 0 : dustWishCost()) >= cost) {
                 if (F.xfer(game, String(ph.creatureUid))) { out.push('préchauffage transféré : ' + tpl.name); labLog('transfert ' + LAB_NOM[vat] + ' : ' + tpl.name); catalyse(vat); }
               } else reserve += cost;
             } else {
               const best = cands[vat][0];
               if (best) {
-                if (labDustFree() >= best.cost) {
+                if (labDustFree() - (best.valuable ? 0 : dustWishCost()) >= best.cost) {
                   if (call('startSpecialIncubator', vat, best.idx)) {
                     out.push('cuve ' + LAB_NOM[vat] + ' : ' + best.name);
                     labLog('lancement ' + LAB_NOM[vat] + ' : ' + best.name + ' — ' + best.why.join(' ; '));
                     catalyse(vat);
                     cands[vat] = labCands(vat);
                   }
-                } else reserve += best.cost;
+                } else if (best.valuable) reserve += best.cost;
               }
             }
           } else if (level() >= 1 && F.pre) {
