@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.3.3
+// @version      3.3.4
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.3.3';
+  const VERSION = '3.3.4';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2522,7 +2522,10 @@
     }
     try {
       const lw = labWork();
-      if (lw && !(away && regionOfZone(lw.z) !== here)) {
+      // Loin de la maison : enchaîner sur un détour labo dans une autre région seulement si la maison n'offrait rien de mieux
+      // que le labo au dernier passage sur place (il y a moins de 15 min). Sinon, retour d'abord (l'histoire passe avant).
+      const hbL = HOMEB.region === home && Date.now() - HOMEB.t < 15 * MIN ? HOMEB.tier : null;
+      if (lw && !(away && regionOfZone(lw.z) !== here && !(hbL != null && hbL < 2.4))) {
         const reg = regionOfZone(lw.z);
         const st = game.specialIncubatorState;
         add({ id: 'labo:' + lw.vat, kind: 'labo', tier: 2.4, score: 0, z: lw.z, region: reg && reg !== here ? reg : null,
