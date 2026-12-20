@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.3
+// @version      3.4.4
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.3';
+  const VERSION = '3.4.4';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -742,6 +742,8 @@
   // Maîtrise de zone : chaque victoire contre une espèce sauvage monte son palier de +1 jusqu'à T10 (maxTier) ;
   // la zone est maîtrisée quand toutes ses espèces non légendaires sont au palier max. Les goulets d'étranglement
   // sont les espèces avec le plus de paliers restants par rapport à leur fréquence d'apparition (poids).
+  // Toutes les espèces (hors légendaires) de la zone sont au palier max : farmer là ne fait plus avancer la maîtrise.
+  const tiersDone = (z) => { try { return reachable(z).length > 0 && masteryTargets(z).length === 0; } catch (e) { return false; } };
   function masteryTargets(z = curZone()) {
     const zp = game.zoneProgress?.[z] || game.zoneProgress?.[String(z)];
     const maxT = num(DB.zones?.[z]?.maxTier) || 10;
@@ -2632,14 +2634,17 @@
     }
     if (!away) {
       // Zone frontière : sa maîtrise ouvre la suite.
-      const fr = chain.find((z) => ok(z) && farmable(z) && !mastered(z) && !leagueGated(z));
+      // Une zone dont toutes les espèces sont au palier max n'a plus rien à gagner au farm : si une zone plus loin est ouverte
+      // et pas maîtrisée, c'est elle la frontière (zone 325 des ruines de Bonville, 21/12 : Zarbi T10, non « maîtrisée »).
+      const frs = chain.filter((z) => ok(z) && farmable(z) && !mastered(z) && !leagueGated(z));
+      const fr = frs.find((z) => !tiersDone(z)) ?? frs[0];
       if (fr != null) {
         let eta = null;
         try { eta = TASKS.radar?.st?.eta; } catch (e) {}
         add({ id: 'frontier:' + fr, kind: 'frontiere', tier: 5, z: fr, label: 'Maîtriser la zone ' + fr, why: ['zone frontière : sa maîtrise ouvre les zones et l\'arène suivantes' + (eta && eta.zone === fr ? ' (≈ ' + eta.duree + ')' : '')], sig: () => zoneSig(fr) });
       }
       // Farm : la zone maîtrisée qui rapporte le plus (mesuré) — à défaut, la plus avancée.
-      const farms = chain.filter((z) => ok(z) && farmable(z) && (mastered(z) || leagueGated(z)));
+      const farms = chain.filter((z) => ok(z) && farmable(z) && (mastered(z) || leagueGated(z) || tiersDone(z)));
       if (farms.length) {
         const met = (z) => { const r = zoneRate(z); return r ? (fxFocus() === 'puissance' ? r.winsH : r.moneyH) : null; };
         const best = farms.map((z) => [z, met(z)]).sort((x, y) => (y[1] ?? -1) - (x[1] ?? -1) || y[0] - x[0]);
