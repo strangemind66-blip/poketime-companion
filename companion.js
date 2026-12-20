@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.2
+// @version      3.4.3
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.2';
+  const VERSION = '3.4.3';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -4724,7 +4724,10 @@
           const gateHere = num(BRAIN.gate) === curZone();
           if (!gateHere) wh.filter((w) => String(w.why).startsWith('quête')).forEach((w) => push(w.s, w.why));
           mt.forEach((m) => push(m.s, 'maîtrise T' + m.t + '→T' + (m.t + m.left)));
-          if (gateHere) wh.filter((w) => String(w.why).startsWith('quête')).forEach((w) => push(w.s, w.why));
+          // Zone frontière pas encore maîtrisée : chaque espèce ajoutée au radar dilue celles qui manquent. On ne garde que les
+          // quêtes qui demandent une espèce précise (pas « n'importe quelle capture », ni un type, ni une fusion).
+          const gateFocus = gateHere && mt.length > 0;
+          if (gateHere) wh.filter((w) => (gateFocus ? w.why === 'quête' : String(w.why).startsWith('quête'))).forEach((w) => push(w.s, w.why));
           // Estimation du nombre de victoires avant maîtrise, radar compris (simulation, toutes les 5 min).
           if (mt.length && Date.now() - num(this.st.etaAt) > 5 * MIN) {
             this.st.etaAt = Date.now();
@@ -4745,7 +4748,7 @@
             const wins = Math.round(sum / N), perH = ECO.combatsH || 400;
             this.st.eta = { zone: z, victoiresRestantes: wins, duree: (wins / perH).toFixed(1) + ' h au rythme de ' + Math.round(perH) + ' victoires/h' };
           }
-          wh.forEach((w) => push(w.s, w.why));
+          if (!gateFocus) wh.forEach((w) => push(w.s, w.why));
           this.st.zone = want.map((w) => w.s + ' (' + w.why + ')');
           if (applyRadar(want.map((w) => w.s), () => game.getZoneRadarTargets?.() || [], (x) => game.toggleZoneRadarTarget(x), nm)) out.push('zone : ' + (this.st.zone.join(', ') || 'aucune cible'));
         }
