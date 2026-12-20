@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.3.4
+// @version      3.4.1
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.3.4';
+  const VERSION = '3.4.1';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -1849,6 +1849,10 @@
   // attaque = la meilleure des deux attaques ; endurance = PV × moyenne des défenses (survie ∝ PV et ∝ défense).
   const offIdx = () => Math.max(AS('attack'), AS('spattack'));
   const defIdx = () => AS('hp') * (AS('defense') + AS('spdefense')) / 2;
+  // Mêmes indices sur les stats de BASE du compte (sans ailes ni boosts temporaires) : la prévision d'arène ne doit pas osciller avec eux.
+  const PMS = (k) => Math.max(1, Number(game.playerMainStats?.[k]) || 0);
+  const offBase = () => Math.max(PMS('attack'), PMS('spattack'));
+  const defBase = () => PMS('hp') * (PMS('defense') + PMS('spdefense')) / 2;
   const regionOrder = () => Object.keys(W.REGIONS || {});
   const masterOf = (r) => call('getMasterBadgeForRegion', r);
   const regionDone = (r) => { const m = masterOf(r); return !!(m && fn('hasBadge') && game.hasBadge(m)); };
@@ -1890,11 +1894,12 @@
   // Appelée chaque seconde. Retourne un message quand il se passe quelque chose.
   function arenaWatch() {
     const as = game.arenaState, now = Date.now();
-    if (!as?.active) return AM.on ? arenaEnded() : '';
+    if (!as?.active) return AM.on ? arenaEnded() : arenaLateWin();
     const team = (as.championTeam || []).filter(Boolean), idx = num(as.currentChampionIndex);
     if (!AM.on) {
       const eng = BR().eng;
       Object.assign(AM, { on: true, id: as.arenaId, at: now, dmg: 0, total: team.reduce((a, c) => a + fl(c.maxHp), 0), n: team.length, maxIdx: idx, frac: 0, O: offIdx(), D: defIdx(), opp: null, stale: null, aborted: false,
+        Ob: offBase(), Db: defBase(), bh: (() => { try { return battleHp(7); } catch (er) { return 0; } })(),
         ours: !!(eng && eng.kind === 'arene' && eng.launched), team: (game.playerTeam || []).filter(Boolean).map((c) => c.name), uids: (game.playerTeam || []).filter(Boolean).map((c) => c.uid), duel: [] });
     }
     const e = team.includes(game.currentEnemy) ? game.currentEnemy : team[idx]; // le jeu combat avec l'objet de championTeam
@@ -1932,6 +1937,23 @@
     }
     return '';
   }
+  // Badge reçu juste après la fin du combat (fenêtre de victoire) : on corrige la mémoire de l'arène.
+  function arenaLateWin() {
+    const w = AM.winCheck;
+    if (!w) return '';
+    if (Date.now() > w.until) { AM.winCheck = null; return ''; }
+    if (!(fn('hasBadge') && game.hasBadge(w.badge))) return '';
+    AM.winCheck = null;
+    const L = BR().arena[w.id];
+    if (L && L.last && !L.last.won) {
+      L.last.won = true; L.last.frac = 1; L.calib = 1; L.streak = 0;
+      const h = (L.hist || [])[(L.hist || []).length - 1];
+      if (h) { h.won = true; h.killer = null; h.frac = 1; }
+      save();
+    }
+    OPT.t = 0;
+    return 'Arène ' + w.id + ' : badge reçu après la fin du combat, victoire enregistrée';
+  }
   function arenaEnded() {
     const id = AM.id, b = BR();
     AM.on = false;
@@ -1940,16 +1962,19 @@
     if (/elite_four/.test(String(id))) try { e4d = game.getEliteFourDefinition?.(id); } catch (e) {}
     const badge = e4d?.rewardBadge || d?.badge;
     const won = !!(badge && fn('hasBadge') && game.hasBadge(badge));
+    AM.winCheck = !won && badge ? { id, badge, until: Date.now() + 2 * MIN } : null;
     const L = b.arena[id] || (b.arena[id] = { tries: 0 });
     L.tries++;
     if (AM.opp) { const h = AM.opp.hp[AM.opp.hp.length - 1]; AM.duel.push({ adv: AM.opp.name, s: Math.round((Date.now() - AM.opp.start) / 1000), degats: Math.round(AM.opp.dmg), pvRestants: h ? Math.round(100 * h[1] / Math.max(1, AM.opp.maxHp)) + ' %' : '?' }); }
     L.last = { at: Date.now(), won, frac: won ? 1 : AM.frac, reached: AM.maxIdx + 1, n: AM.n, O: AM.O, D: AM.D, stale: AM.stale, opp: AM.opp && AM.opp.name, min: (Date.now() - AM.at) / MIN,
-      ours: AM.ours, equipe: AM.team, duel: AM.duel, hpT: AM.total };
-    if (!won && fl(L.lastPred) > 0) L.calib = Math.min(fl(L.calib) || 1, Math.max(0.02, fl(AM.frac) / fl(L.lastPred)));
+      ours: AM.ours, equipe: AM.team, duel: AM.duel, hpT: AM.total, Ob: AM.Ob, Db: AM.Db, bh: AM.bh };
+    // Recalage amorti : moyenne géométrique avec le précédent, plancher ×0,2 (une défaite malchanceuse ne bloque plus l'arène).
+    if (!won && fl(L.lastPred) > 0) { const rr = Math.min(1, Math.max(0.05, fl(AM.frac) / fl(L.lastPred))); L.calib = Math.max(0.2, Math.min(1, Math.sqrt((fl(L.calib) || 1) * rr))); }
     if (won) L.calib = 1;
     L.lastPred = 0;
     L.hist = (L.hist || []).concat([{ ours: !!AM.ours, at: Date.now(), won, uids: AM.uids || [], killer: won ? null : (AM.stale?.name || (AM.opp && AM.opp.name) || null), reached: AM.maxIdx + 1, frac: L.last.frac, stale: !!AM.stale }]).slice(-8);
     L.streak = won ? 0 : num(L.streak) + 1;
+    if (!won && AM.ours && !AM.stale && fl(L.last.frac) > fl(bestRef(L)?.frac)) L.best = Object.assign({}, L.last, { uids: (AM.uids || []).slice() });
     FC.clear();
     OPT.t = 0;
     const eng = b.eng;
@@ -2008,8 +2033,31 @@
   }
   // Après une défaite : une équipe nettement mieux adaptée (+15 % de couverture pondérée sur le bloqueur, et différente de
   // toutes les équipes perdantes) autorise un nouvel essai tout de suite ; sinon il faut se renforcer.
+  // Meilleur essai de l'arène (le plus de PV adverses retirés, avec notre équipe). Reconstitué depuis l'historique si besoin
+  // (les stats au début de ce combat sont alors celles du dernier essai : prévision un peu prudente).
+  function bestRef(L) {
+    if (!L || !L.last || L.last.won) return null;
+    if (!L.best) {
+      const h = (L.hist || []).filter((x) => x && x.ours && !x.won && !x.stale && (x.uids || []).length).sort((a, b) => fl(b.frac) - fl(a.frac))[0];
+      if (!h || !L.last.ours) return null;
+      let bh = 0;
+      try { bh = battleHp(7); } catch (er) {}
+      L.best = Object.assign({}, L.last, { at: h.at, frac: h.frac, reached: h.reached, uids: h.uids.slice(), stale: null, Ob: L.last.Ob || L.last.O, Db: L.last.Db || L.last.D, bh: L.last.bh || bh, reconstitue: true });
+    }
+    return L.best;
+  }
+  // Équipe du meilleur essai (au moins 30 % des PV adverses), si au moins 5 de ses Pokémon sont disponibles.
+  function bestTeam(id, filter = () => true) {
+    const L = BR().arena?.[id], bb = bestRef(L);
+    if (!bb || fl(bb.frac) < 0.3) return null;
+    const byUid = new Map(mineAll().map((c) => [c.uid, c]));
+    const out = (bb.uids || []).map((u) => byUid.get(u)).filter((c) => c && filter(c));
+    return out.length >= Math.min(5, (bb.uids || []).length) ? out : null;
+  }
   function retryWithNewTeam(id) {
     if (FC.has(id) && Date.now() - FC.get(id).t < 60000) return FC.get(id).v;
+    // Une équipe a déjà fait ses preuves en combat réel : pas de « nouvelle équipe » tirée du modèle de couverture.
+    if (bestTeam(id)) { FC.set(id, { t: Date.now(), v: null }); return null; }
     let v = null;
     try {
       const opp = badgeOpp(false, true);
@@ -2058,7 +2106,7 @@
   function arenaForecast(id) {
     const L = BR().arena[id];
     if (!L || !L.last || L.last.won) return { ready: true, ratio: null, note: 'premier essai' };
-    const x = L.last, gO = offIdx() / Math.max(1, x.O), gD = defIdx() / Math.max(1, x.D);
+    const bb = bestRef(L), x = bb && fl(bb.frac) >= 0.3 && fl(bb.frac) > fl(L.last.frac) ? bb : L.last, gO = x.Ob ? offBase() / Math.max(1, x.Ob) : offIdx() / Math.max(1, x.O), gD = x.Db ? defBase() / Math.max(1, x.Db) : defIdx() / Math.max(1, x.D);
     if (!x.won && x.ours) {
       const nt = retryWithNewTeam(id);
       if (nt && nt.ok) return { ready: true, ratio: nt.gain, note: 'Après la défaite contre ' + (nt.focus.map(pkName).join(', ') || 'l\'adversaire') + ' : nouvelle équipe mieux adaptée (couverture ×' + nt.gain.toFixed(2) + ') — ' + nt.team.join(', ') };
@@ -2070,7 +2118,8 @@
       pred = gO; need = x.stale.need;
       note = 'Impasse contre ' + pkName(x.stale.name) + ' : dégâts ×' + (Number.isFinite(need) ? need.toFixed(2) : '∞') + ' requis, ×' + gO.toFixed(2) + ' acquis depuis.';
     } else {
-      const gH = x.hpT ? battleHp(7) / Math.max(1, x.hpT) : 1;
+      // PV de notre équipe comparés à ceux de notre équipe au dernier essai (avant 3.4.0 : aux PV de l'équipe adverse).
+      const gH = x.bh ? Math.min(3, Math.max(0.5, battleHp(7) / Math.max(1, x.bh))) : x.hpT ? battleHp(7) / Math.max(1, x.hpT) : 1;
       pred = x.frac * gO * gD * Math.min(20, gH); need = 1.15; L.prRaw = pred;
       if (fl(L.calib) > 0 && fl(L.calib) < 1) pred *= fl(L.calib);
       try {
@@ -2101,6 +2150,20 @@
       }
       if (ok) L.readyUntil = Date.now() + 15 * MIN;
       else if (Date.now() < fl(L.readyUntil) && pred >= need * 0.8) ok = true;
+    } catch (er) {}
+    // Essai rapproché : la meilleure équipe a déjà retiré plus de 60 % des PV adverses et la prévision atteint 75 % de l'objectif.
+    // Un essai dure moins d'une minute et les résultats varient beaucoup : on retente toutes les 30 min.
+    try {
+      if (!ok && !late && !x.stale && bb && fl(bb.frac) >= 0.6 && pred >= need * 0.75 && Date.now() - fl(L.last.at) > 30 * MIN) {
+        ok = true; note = '[essai rapproché : la meilleure équipe a retiré ' + Math.round(fl(bb.frac) * 100) + ' % des PV adverses, un essai toutes les 30 min] ' + note;
+      }
+    } catch (er) {}
+    // Défi déjà décidé, pas encore lancé : on le tient 3 min (préparation de l'équipe), même si la prévision repasse juste sous le seuil.
+    try {
+      const eg = BR().eng;
+      if (!ok && !late && eg && eg.kind === 'arene' && eg.aId === id && !eg.launched && Date.now() - fl(eg.at) < 3 * MIN && pred >= need * 0.6) {
+        ok = true; note = '[défi décidé : maintenu pendant la préparation] ' + note;
+      }
     } catch (er) {}
     return { ready: ok || late, ratio: Number.isFinite(need) ? pred / need : 0, note, gO, gD };
   }
@@ -2233,7 +2296,9 @@
       const cat = (game.protectedShards || []).includes(fam) ? 0 : Math.min(50, usable);
       const fr = labFamRate(fam);
       const rest = Math.max(0, goal - cat);
-      const hours = rest <= 0 ? 0.05 : fr.rate > 0 ? rest / fr.rate : Infinity;
+      // Une famille d'une autre région coûte deux changements de région : pénalité de 3 min, pour regrouper les expériences.
+      const away = fr.z != null && regionOfZone(fr.z) && regionOfZone(fr.z) !== curRegion();
+      const hours = (rest <= 0 ? 0.05 : fr.rate > 0 ? rest / fr.rate : Infinity) + (away ? 0.05 : 0);
       if (!Number.isFinite(hours)) return;
       let value = 10;
       const why = [];
@@ -2692,6 +2757,7 @@
     }
     if (e.kind === 'arene') return execArena(e);
     if (e.kind === 'rival') return execRival(e);
+    if (e.kind === 'dresseurs') return execTrainers(e);
     return goZone(e.z);
   }
   function execArena(e) {
@@ -2763,6 +2829,23 @@
   // Après un engagement perdu en zone d'arène (défaite), le jeu nous y laisse : la prochaine exécution nous ramène.
   // Trop de défaites dans une zone de farm : on la met de côté (10 min, doublé) et on réévalue.
   let lossMemo = { z: 0, w: 0, l: 0 };
+  // Dresseurs d'arène : l'équipe est alignée sur la zone dès l'arrivée (la tâche Équipe ne passe que toutes les 2 min),
+  // et les défaites d'avant l'alignement ne comptent pas pour le garde-fou.
+  function execTrainers(e) {
+    const align = () => {
+      e.teamAt = Date.now();
+      oppMemo.t = 0; last.team = 0;
+      try { TASKS.team.run(); } catch (er) {}
+      lossMemo = { z: 0, w: 0, l: 0 };
+    };
+    if (curZone() !== e.z) {
+      const r = goZone(e.z);
+      if (curZone() === e.z) align();
+      return r;
+    }
+    if (!e.teamAt) align();
+    return '';
+  }
   function lossGuard() {
     const cz = curZone(), wl = winsLosses();
     if (lossMemo.z !== cz) { lossMemo = { z: cz, w: wl.w, l: wl.l }; return ''; }
@@ -4040,7 +4123,9 @@
         const train = new Set();
         if (badge && badge.ready) {
           // 2a) Arène défiable : toute l'équipe = la meilleure couverture de l'équipe du champion, avec les stats actuelles.
-          const r = arenaPick(badge, size - want.length, (c) => !locked(c));
+          const bt = bestTeam(badge.id, (c) => !locked(c));
+          const r = bt ? { out: bt.filter((c) => !want.includes(c)).slice(0, Math.max(0, size - want.length)), perOpp: [], focus: [], changed: [], score: 0 } : arenaPick(badge, size - want.length, (c) => !locked(c));
+          if (bt) plan.meilleurEssai = 'équipe du meilleur essai (' + Math.round(100 * fl(BR().arena[badge.id]?.best?.frac)) + ' % des PV adverses)';
           if (r.focus?.length) plan.cibleApresDefaite = r.focus.map(pkName);
           if (r.changed?.length) plan.remplacements = r.changed;
           plan.pvEquipe = r.out.reduce((s, c) => s + num(c.maxHp), 0);
