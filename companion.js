@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.7
+// @version      3.4.8
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.7';
+  const VERSION = '3.4.8';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -1877,7 +1877,18 @@
   function homeRegion() {
     const ord = regionOrder(), cur = curRegion();
     const open = ord.filter((r) => regionOpen(r));
-    const h = open.find((r) => !regionDone(r)) || open[open.length - 1] || cur;
+    // 3.4.8 : une quête d'histoire de la chaîne principale qui demande une zone (ex. Route Victoire en 344) garde sa région comme
+    // maison, même après le badge Maître (la suite de l'histoire d'Unys n'arrive qu'après la fin de celle de Sinnoh).
+    let sh = null;
+    try {
+      for (const q of storyQuests()) {
+        const id = String(q.id), z = num(q.specialParams?.requiredZone);
+        if (!z || /census/.test(id) || num(q.specialParams?.minIvPercent) >= 80 || q.trackingKey === 'creature_captured') continue;
+        const r = regionOfZone(z);
+        if (r && open.includes(r) && (!sh || ord.indexOf(r) < ord.indexOf(sh))) sh = r;
+      }
+    } catch (e) {}
+    const h = sh || open.find((r) => !regionDone(r)) || open[open.length - 1] || cur;
     BR().home = h;
     return h;
   }
@@ -2803,12 +2814,17 @@
     const b = BR(), e = b.eng;
     if (!e) return '';
     if (e.side && curZone() === e.z) e.spent += 5000;
+    // 3.4.8 : au plus un changement de région toutes les 3 min (le diagnostic de 18h41 montrait un aller-retour toutes les 5 s).
+    const regionWait = () => { const lr = num(b.lastRegionAt); return e.kind !== 'arene' && Date.now() - lr < 3 * MIN; };
     if (e.kind === 'region' || e.kind === 'retour') {
-      if (curRegion() !== e.region) { call('changeRegion', e.region); if (curRegion() === e.region) { e.done = 'arrivé'; OPT.t = 0; return 'Région → ' + e.region; } e.done = 'refusé par le jeu'; block('q:' + e.id, 30, 120); }
+      if (curRegion() !== e.region && regionWait()) return '';
+      if (curRegion() !== e.region) { b.lastRegionAt = Date.now(); call('changeRegion', e.region); if (curRegion() === e.region) { e.done = 'arrivé'; OPT.t = 0; return 'Région → ' + e.region; } e.done = 'refusé par le jeu'; block('q:' + e.id, 30, 120); }
       else e.done = 'arrivé';
       return '';
     }
     if (e.region && e.region !== curRegion()) {
+      if (regionWait()) return '';
+      b.lastRegionAt = Date.now();
       call('changeRegion', e.region);
       OPT.t = 0;
       if (curRegion() === e.region) return 'Région → ' + e.region + ' (' + e.label + ')';
@@ -3716,56 +3732,61 @@
         return out.length ? 'Poussière : ' + out.join(', ') : '';
       },
       variantDust(out, money) {
+        // 3.4.8 : chaque achat de la boutique de poussière sauvegarde toute la partie (saveGame immédiat dans le jeu).
+        // La 3.4.7 en enchaînait une dizaine d'un coup chaque minute → jeu figé chez Alban après son F5 (21/12 vers 19h).
+        // Désormais : au plus 2 achats par passage (≤ 2 sauvegardes par minute), et pause de 30 min si un achat prend plus de 400 ms.
         if (game.specialIncubatorState?.unlocked !== true || !fn('buyDustItem') || S.variantDust === false) return 'inactif';
+        if (Date.now() < num(this.st.slowUntil)) return 'en pause (achat trop lent) jusqu\'à ' + new Date(this.st.slowUntil).toLocaleTimeString();
         const sh = () => num(game.shadowDust), sy = () => num(game.shinyDust), pc = () => game.dustShopPurchaseCounts || {};
+        let budget = 2;
         const buyOne = (id, have) => {
-          if (blocked('dust:' + id)) return false;
-          const d0 = have();
+          if (budget <= 0 || blocked('dust:' + id)) return false;
+          budget--;
+          const d0 = have(), t0 = Date.now();
           try { game.buyDustItem(id); } catch (e) {}
+          const dt = Date.now() - t0;
+          this.st.lastMs = dt;
+          if (dt > 400) { this.st.slowUntil = Date.now() + 30 * MIN; budget = 0; log('Poussière : achat lent (' + dt + ' ms), échanges en pause 30 min'); }
           if (have() < d0) return true;
           block('dust:' + id, 30, 240);
           return false;
         };
-        // a) Contribution des variantes : +1 point de taux par niveau pour chaque Pokémon Ombre / Chromatique (équipe et pension).
-        const VAR = { shadow_contribution: [sh, [2, 4, 8, 16, 32], 'Contribution Ombre'], shiny_contribution: [sy, [4, 8, 16, 32, 64], 'Contribution Chromatique'] };
-        for (const [id, [have, costs, nom]] of Object.entries(VAR)) {
+        const SHR = num(S.shadowReserve ?? 500), SYR = num(pc().shiny_contribution) >= 5 ? 20 : 130;
+        // a) Contribution des variantes (+1 point de taux par niveau pour chaque Pokémon Ombre / Chromatique, équipe et pension).
+        const VAR = [['shadow_contribution', sh, [2, 4, 8, 16, 32], 'Contribution Ombre'], ['shiny_contribution', sy, [4, 8, 16, 32, 64], 'Contribution Chromatique']];
+        for (const [id, have, costs, nom] of VAR) {
           const lv = num(pc()[id]);
           if (lv < costs.length && have() >= costs[lv] && buyOne(id, have)) out.push(nom + ' niv. ' + (lv + 1));
         }
-        // Chaque échange sauvegarde la partie : au plus 4 échanges par usage et par minute (pierres, essence, prisme).
-        const SHR = num(S.shadowReserve ?? 500), SYR = num(pc().shiny_contribution) >= 5 ? 20 : 130;
-        const used = {};
-        const sink = (id, have, cost, reserve) => (used[id] || 0) < 4 && have() >= cost + reserve && buyOne(id, have) && (used[id] = (used[id] || 0) + 1) > 0;
-        // b) Pierres de prestige : stock visé = besoin des objectifs + Pokémon au niveau max, au moins 20, au plus 300.
+        const keep = num(S.dustReserve) + num(LAB.reserve) + num(this.st.wishCost);
+        const toEssence = (need) => { if (money() < need && sh() >= 1 + SHR && buyOne('shadow_dust_to_essence', sh)) { out.push('2 500 Poussière d\'Essence (Ombre)'); return true; } return false; };
+        // b) Module Porygon-Z (accord d'Alban, 21/12) : une seule fois ; ses filtres restent ceux du jeu.
+        if (!game.hasAutoCatcher && S.autoCatcherBuy !== false) {
+          if (money() >= 10000 && budget > 0 && !blocked('dust:auto_catcher')) {
+            budget--;
+            try { game.buyDustItem('auto_catcher'); } catch (e) {}
+            if (game.hasAutoCatcher) out.push('Module Porygon-Z (auto-capture)'); else block('dust:auto_catcher', 30, 240);
+          } else toEssence(10000);
+        }
+        // c) Encens d'errant tant qu'une quête de collection de Noël reste à faire (2 en stock au plus).
+        const xs = game.christmasQuestState || {};
+        const birds = Object.keys(xs.progress || {}).some((k) => /^xmas_collect/.test(k) && !xs.claimed?.[k]);
+        if (birds && num(game.items?.roamer_incense_30m) < 2) {
+          if (money() >= 25000 + keep) { if (buyOne('roamer_incense_30m_shop', money)) out.push('Encens d\'errant (Noël)'); }
+          else toEssence(25000 + keep);
+        }
+        // d) Pierres de prestige : stock visé = besoin des objectifs + Pokémon au niveau max, au moins 20, au plus 100.
         const all = [...(game.playerTeam || []), ...(game.pension || []), ...(game.storage || [])].filter(Boolean);
         const readyNeed = all.filter((c) => num(c.level) >= 100 + num(c.prestige) * 10).reduce((a, c) => a + num(c.prestige) + 1, 0);
         const stones = () => num(game.items?.prestige_stone);
-        const stoneGoal = Math.min(300, Math.max(20, stoneNeed() + stones() + readyNeed));
-        let gotS = 0;
-        while (stones() < stoneGoal && sink('shadow_dust_to_prestige_stone', sh, 3, SHR)) gotS++;
-        if (gotS) out.push(gotS + ' Pierre(s) de prestige (Ombre)');
-        // c) Prisme : 5 Chromatiques plutôt que l'achat en essence, quand la croissance en veut un.
+        const stoneGoal = Math.min(100, Math.max(20, stoneNeed() + stones() + readyNeed));
+        if (stones() < stoneGoal && sh() >= 3 + SHR && buyOne('shadow_dust_to_prestige_stone', sh)) out.push('Pierre de prestige (Ombre)');
+        // e) Prisme : 5 Chromatiques plutôt que l'achat en essence, quand la croissance en veut un.
         const W = TASKS.growth?.st?.want || {};
-        if (W.prism && num(game.items?.prism_iv) <= 0 && sink('shiny_dust_to_prism_iv', sy, 5, SYR)) out.push('Prisme (Chromatiques)');
-        // d) Essence : de quoi payer le vœu en cours, l'Encens d'errant (Noël) et le Slot Radar +1, plus une marge.
-        const xs = game.christmasQuestState || {};
-        const birds = Object.keys(xs.progress || {}).some((k) => /^xmas_collect/.test(k) && !xs.claimed?.[k]);
-        const wantIncense = birds && num(game.items?.roamer_incense_30m) < 2;
-        const wantRadar = !(num(game.dustShopRadarSlotBonus) > 0);
-        const wantCatcher = !game.hasAutoCatcher && S.autoCatcherBuy !== false;
-        const goal = num(S.dustReserve) + num(LAB.reserve) + 30000 + num(this.st.wishCost) + (wantIncense ? 30000 : 0) + (wantCatcher ? 10000 : 0) + (wantRadar ? 1e6 : 0);
-        let gotE = 0;
-        while (money() < goal && sink('shadow_dust_to_essence', sh, 1, SHR)) gotE++;
-        if (gotE) out.push(gotE * 2500 + ' Poussière d\'Essence (Ombre)');
-        const keep = num(S.dustReserve) + num(LAB.reserve) + num(this.st.wishCost);
-        // Module Porygon-Z (accord d'Alban, 21/12) : une seule fois ; ses filtres restent ceux du jeu.
-        if (wantCatcher && money() >= 10000 && !blocked('dust:auto_catcher')) {
-          try { game.buyDustItem('auto_catcher'); } catch (e) {}
-          if (game.hasAutoCatcher) out.push('Module Porygon-Z (auto-capture)'); else block('dust:auto_catcher', 30, 240);
-        }
-        if (wantIncense && money() >= 25000 + keep && buyOne('roamer_incense_30m_shop', money)) out.push('Encens d\'errant (Noël)');
-        if (wantRadar && money() >= 1e6 + keep && buyOne('radar_slot_plus', money)) out.push('Slot Radar +1');
-        return (game.hasAutoCatcher ? 'Porygon-Z ✓, ' : '') + 'Ombre ' + sh() + ', Chromatiques ' + sy() + ', Pierres ' + stones() + '/' + stoneGoal + ', essence visée ' + Math.round(goal);
+        if (W.prism && num(game.items?.prism_iv) <= 0 && sy() >= 5 + SYR && buyOne('shiny_dust_to_prism_iv', sy)) out.push('Prisme (Chromatiques)');
+        // f) Vœu de la croissance (Patch, Pilule…) : l'essence manquante vient de l'Ombre, un échange à la fois.
+        if (num(this.st.wishCost) > 0) toEssence(keep + 1);
+        return (game.hasAutoCatcher ? 'Porygon-Z ✓, ' : '') + 'Ombre ' + sh() + ', Chromatiques ' + sy() + ', Pierres ' + stones() + '/' + stoneGoal + (this.st.lastMs != null ? ', dernier achat ' + this.st.lastMs + ' ms' : '');
       },
     },
     mastery: {
@@ -5385,8 +5406,17 @@
       if (now - (last[id] || 0) < t.every) continue;
       last[id] = now;
       try {
+        const t0 = Date.now();
         const r = t.run.call(t);
         t.errs = 0;
+        // 3.4.8 : garde-fou contre les tâches qui figent le jeu (deux passages de plus de 1,5 s d'affilée → pause 30 min).
+        const dt = Date.now() - t0;
+        if (dt > 1500) {
+          t.slow = (t.slow || 0) + 1;
+          errLog.unshift({ t: new Date().toISOString(), tache: id, msg: 'passage lent : ' + dt + ' ms' });
+          if (errLog.length > 50) errLog.pop();
+          if (t.slow >= 2 && id !== 'cerveau') { last[id] = now + 30 * MIN - t.every; t.slow = 0; log('Tâche ' + id + ' en pause 30 min (passages de plus de 1,5 s)'); }
+        } else t.slow = 0;
         if (r) { log(r); t.lastMsg = r; t.lastAt = now; }
       } catch (e) {
         errors++;
