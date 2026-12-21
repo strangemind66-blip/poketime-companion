@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.5
+// @version      3.4.7
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.5';
+  const VERSION = '3.4.7';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -743,7 +743,21 @@
   // la zone est maîtrisée quand toutes ses espèces non légendaires sont au palier max. Les goulets d'étranglement
   // sont les espèces avec le plus de paliers restants par rapport à leur fréquence d'apparition (poids).
   // Toutes les espèces (hors légendaires) de la zone sont au palier max : farmer là ne fait plus avancer la maîtrise.
-  const tiersDone = (z) => { try { return reachable(z).length > 0 && masteryTargets(z).length === 0; } catch (e) { return false; } };
+  // 3.4.7 : le jeu exige aussi requiredBosses / requiredEpics (table des zones). Une zone sans espèce de maîtrise
+  // (villes, ruines de Bonville : excludeFromZoneMastery) n'est jamais maîtrisée par le jeu et ne bloque rien.
+  const masteryPool = (z) => (DB.pools?.[z] || DB.pools?.[String(z)] || []).filter((e) => e && e.name && !e.excludeFromZoneMastery);
+  const masteryExcluded = (z) => new Set((DB.pools?.[z] || DB.pools?.[String(z)] || []).filter((e) => e && e.name && e.excludeFromZoneMastery).map((e) => e.name));
+  function elitesLeft(z) {
+    const d = DB.zones?.[z] || DB.zones?.[String(z)] || {}, p = game.zoneProgress?.[z] || game.zoneProgress?.[String(z)] || {};
+    return { boss: Math.max(0, num(d.requiredBosses) - num(p.bossesDefeated)), epic: Math.max(0, num(d.requiredEpics) - num(p.epicsDefeated)) };
+  }
+  const tiersDone = (z) => {
+    try {
+      if (DB.pools && (DB.pools[z] || DB.pools[String(z)]) && !masteryPool(z).length) return true;
+      const el = elitesLeft(z);
+      return reachable(z).length > 0 && masteryTargets(z).length === 0 && !el.boss && !el.epic;
+    } catch (e) { return false; }
+  };
   function masteryTargets(z = curZone()) {
     const zp = game.zoneProgress?.[z] || game.zoneProgress?.[String(z)];
     const maxT = num(DB.zones?.[z]?.maxTier) || 10;
@@ -751,8 +765,9 @@
     const w = {};
     for (const e of (DB.pools?.[z] || DB.pools?.[String(z)] || [])) if (e && e.name) w[e.name] = (w[e.name] || 0) + (Number(e.weight) || 1);
     const tot = Object.values(w).reduce((a, b) => a + b, 0) || 1;
-    const out = [];
+    const out = [], excl = masteryExcluded(z);
     for (const sp of reachable(z)) {
+      if (excl.has(sp)) continue;
       let rar = null;
       try { rar = game.getNaturalRarity?.(sp); } catch (e) {}
       if (rar === 'legendary') continue;
@@ -810,14 +825,14 @@
   };
   const TOWER_SHOP = { // Marques du Triomphe
     relicAutoPilotUnlock: { w: 60, feature: 'towerRelicAuto', cost: [400] }, // nécessaire aux vraies ascensions auto
-    teamContribution: { w: 8, lvl: (pb) => Math.round((Number(pb.team_contribution) || 0) / 0.01), cost: ([100, 210, 330, 460, 600, 750, 910, 1080, 1260, 1450, 1650, 1860, 2080, 2310, 2550, 2800, 3060, 3330, 3610, 3900, 4200, 4510, 4830, 5160, 5500, 5850, 6210, 6580, 6960, 7350, 7750, 8160, 8580, 9010, 9450, 9900, 10360, 10830, 11310, 11800, 12300, 12810, 13330, 13860, 14400, 14950, 15510, 16080, 16660, 17250]) },
+    teamContribution: { w: 1, lvl: (pb) => Math.round((Number(pb.team_contribution) || 0) / 0.01), cost: ([100, 210, 330, 460, 600, 750, 910, 1080, 1260, 1450, 1650, 1860, 2080, 2310, 2550, 2800, 3060, 3330, 3610, 3900, 4200, 4510, 4830, 5160, 5500, 5850, 6210, 6580, 6960, 7350, 7750, 8160, 8580, 9010, 9450, 9900, 10360, 10830, 11310, 11800, 12300, 12810, 13330, 13860, 14400, 14950, 15510, 16080, 16660, 17250]) },
     bossMarkBonus: { w: 6, lvl: (pb) => num(pb.boss_mark_bonus), cost: [150, 300, 500, 750, 1000] },
     pensionSlot: { w: 5, lvl: (pb) => num(pb.towerPensionSlotLevel), geo: [600, 1.2] },
     permanentXP: { w: 2, lvl: (pb) => num(pb.towerPermanentXpLevel), geo: [220, 1.1] },
     towerCombatSpeedUnlock: { w: 3, lvl: (pb) => num(pb.tower_combat_speed), cost: [500, 1000, 2000, 4000, 8000] },
     relicDoublePick: { w: 3, lvl: (pb) => num(pb.boss_relic_pick_bonus), cost: [1200] },
-    towerBatchRuns: { w: 2, lvl: (pb) => num(pb.tower_batch_runs), cost: [400, 600, 900, 1350, 2025, 3000, 4500, 6750, 10100] },
-    ascentMemory: { w: 2, lvl: (pb) => Math.round((Number(pb.tower_start_pct) || 0) / 0.01), cost: [100, 210, 330, 460, 600, 750, 910, 1080, 1260, 1450, 1650, 1860, 2080, 2310, 2550, 2800, 3060, 3330, 3610, 3900, 4200, 4510, 4830, 5160, 5500, 5850, 6210, 6580, 6960, 7350] },
+    towerBatchRuns: { w: 0, lvl: (pb) => num(pb.tower_batch_runs), cost: [400, 600, 900, 1350, 2025, 3000, 4500, 6750, 10100] },
+    ascentMemory: { w: 0.5, lvl: (pb) => Math.round((Number(pb.tower_start_pct) || 0) / 0.01), cost: [100, 210, 330, 460, 600, 750, 910, 1080, 1260, 1450, 1650, 1860, 2080, 2310, 2550, 2800, 3060, 3330, 3610, 3900, 4200, 4510, 4830, 5160, 5500, 5850, 6210, 6580, 6960, 7350] },
     autoFightAdvancedUnlock: { w: 40, feature: 'autoFightAdvanced', cost: [15000] },
     towerPensionUnlock: { w: 30, feature: 'towerPensionXp', cost: [50000] },
     relicReroll: { w: 1, lvl: (pb) => num(pb.relic_reroll), cost: [400, 800] },
@@ -2606,10 +2621,15 @@
         continue;
       }
       const story = String(n.q.id).startsWith('story_'), rocket = !story && isRocketQ(n.q), region = n.region || null;
+      const sp0 = (q) => q.specialParams || {};
       if (away && (region || regionOfZone(z)) !== here) continue;
       const v = story || rocket ? 0 : questValueMin(n.q);
       const sp = n.q.specialParams || {};
-      add({ id: 'q:' + n.q.id, kind: n.mission || rocket ? 'mission' : 'capture', tier: story ? (n.mission ? 7 : 9) : rocket ? 7.5 : Math.min(4.9, 3 + v / 120), score: v, z, region, q: n.q,
+      // 3.4.7 : quêtes d'histoire hors de la chaîne principale (le recensement ne débloque rien) et légendaires à seuil
+      // d'IV élevé (dizaines de captures) : après les quêtes qui ouvrent la suite.
+      const sideStory = story && /census/.test(String(n.q.id));
+      const ivHeavy = story && num(sp0(n.q).minIvPercent) >= 80;
+      add({ id: 'q:' + n.q.id, kind: n.mission || rocket ? 'mission' : 'capture', tier: story ? (sideStory ? 4.5 : ivHeavy ? 6 : n.mission ? 7 : 9) : rocket ? 7.5 : Math.min(4.9, 3 + v / 120), score: v, z, region, q: n.q,
         label: (n.mission ? n.mission + ' : ' : rocket ? 'Mission Rocket : ' : 'Capture : ') + (n.species ? n.species.map(pkName).join('/') : n.type || 'espèces') + ' (zone ' + z + ')',
         why: [(n.q.title || n.q.id) + (story ? ' (histoire)' : rocket ? ' (Team Rocket : la mission suivante n\'arrive qu\'après celle-ci)' : ' — vaut ≈ ' + Math.round(v) + ' min de farm'), ...(n.quality ? [n.quality + ' — seules les captures qui relèvent une stat sont faites'] : [])],
         side: !story && !rocket, sig: n.sig != null ? () => String(n.sig) : () => String(n.q.progress ?? n.q.current) + '/' + (sp.capturedSpecies || []).length + '/' + (sp.bestCaptureAttempt?.ivPercent ?? '') + '/' + JSON.stringify(sp.captureRequirementsProgress || {}) + JSON.stringify(sp.captureRequirementsBestIv || {}),
@@ -2645,7 +2665,12 @@
       if (fr != null) {
         let eta = null;
         try { eta = TASKS.radar?.st?.eta; } catch (e) {}
-        add({ id: 'frontier:' + fr, kind: 'frontiere', tier: 5, z: fr, label: 'Maîtriser la zone ' + fr, why: ['zone frontière : sa maîtrise ouvre les zones et l\'arène suivantes' + (eta && eta.zone === fr ? ' (≈ ' + eta.duree + ')' : '')], sig: () => zoneSig(fr) });
+        const el = elitesLeft(fr), onlyElites = (el.boss || el.epic) && !masteryTargets(fr).length;
+        const elTxt = [el.boss ? el.boss + ' boss' : '', el.epic ? el.epic + ' épique' + (el.epic > 1 ? 's' : '') : ''].filter(Boolean).join(' et ');
+        add({ id: 'frontier:' + fr, kind: 'frontiere', tier: 5, z: fr, label: 'Maîtriser la zone ' + fr + (elTxt ? ' (reste ' + elTxt + ' à vaincre)' : ''),
+          why: ['zone frontière : sa maîtrise ouvre les zones et l\'arène suivantes' + (eta && eta.zone === fr ? ' (≈ ' + eta.duree + ')' : ''),
+            ...(elTxt ? ['le jeu exige aussi ' + elTxt + ' vaincu(s) dans la zone (apparition au hasard, ≈ 1 boss pour 80 victoires)'] : [])],
+          sig: () => zoneSig(fr), patience: onlyElites ? 45 : 20 });
       }
       // Farm : la zone maîtrisée qui rapporte le plus (mesuré) — à défaut, la plus avancée.
       const farms = chain.filter((z) => ok(z) && farmable(z) && (mastered(z) || leagueGated(z) || tiersDone(z)));
@@ -3297,12 +3322,13 @@
         if (captureNeeds().some((n) => n.roamer)) useFor(/./, 'roamer_incense_30m', /roamer|incense/i);
         // Événement de Noël : les Pokémon de Noël arrivent comme vagabonds → Encens d'errant tant qu'il manque des espèces.
         const xs = game.christmasQuestState;
-        if (xs && fn('claimChristmasQuest') && !xs.claimed?.xmas_collect_all_4 && (xs.capturedSpecies || []).length < 4 &&
+        const xmasCollect = xs && Object.keys(xs.progress || {}).filter((k) => /^xmas_collect/.test(k) && !xs.claimed?.[k]);
+        if (xs && fn('claimChristmasQuest') && (xmasCollect.length || (!xs.claimed?.xmas_collect_all_4 && (xs.capturedSpecies || []).length < 4)) &&
             num(game.items?.roamer_incense_30m) > 0 && !blocked('use:roamer_incense_30m') && !busy() &&
             !(game.activeBoosts || []).some((b) => b && /roamer|incense/i.test(JSON.stringify(b)))) {
           const n0 = num(game.items.roamer_incense_30m);
           call('useItem', 'roamer_incense_30m', 1);
-          if (num(game.items?.roamer_incense_30m) < n0) out.push('Encens d\'errant (Pokémon de Noël : ' + (xs.capturedSpecies || []).length + '/4)'); else block('use:roamer_incense_30m', 30, 240);
+          if (num(game.items?.roamer_incense_30m) < n0) out.push('Encens d\'errant (Pokémon de Noël : ' + (xmasCollect.length ? xmasCollect.join(', ') : (xs.capturedSpecies || []).length + '/4') + ')'); else block('use:roamer_incense_30m', 30, 240);
         }
         if (out.length) save();
         return out.length ? 'Quêtes : ' + out.join(', ') : '';
@@ -3323,7 +3349,11 @@
       label: 'Événement de Noël (quêtes et paliers)', every: 60000,
       run() {
         const out = [];
-        for (const id of ['xmas_first_catch', 'xmas_active_wins', 'xmas_ice_defeats', 'xmas_collect_all_4']) {
+        // Toutes les quêtes que le jeu suit, y compris celles des vagues suivantes (ex. xmas_collect_birds le 21/12).
+        const xs = game.christmasQuestState || {};
+        const ids = new Set(['xmas_first_catch', 'xmas_active_wins', 'xmas_ice_defeats', 'xmas_collect_all_4', ...Object.keys(xs.progress || {}), ...Object.keys(xs.claimed || {})]);
+        for (const id of ids) {
+          if (xs.claimed?.[id]) continue;
           if (call('claimChristmasQuest', id) === true) out.push(id);
         }
         for (const id of ['xmas_comm_1', 'xmas_comm_2', 'xmas_comm_3', 'xmas_comm_4']) {
@@ -3642,6 +3672,8 @@
       run() {
         const money = () => Number(game.essenceDust) || 0;
         const out = [];
+        // 0) 3.4.7 — Poussières d'Ombre et Chromatiques (labo débloqué) : contributions puis échanges répétables du jeu.
+        try { this.st.variant = this.variantDust(out, money); } catch (e) { this.st.variant = 'erreur : ' + e.message; }
         // 1) Pierres de prestige (PokéMart, payées en poussière) pour les Pokémon prêts au prestige.
         const all = [...(game.playerTeam || []), ...(game.pension || []), ...(game.storage || [])].filter(Boolean);
         const ready = all.filter((c) => num(c.level) >= 100 + num(c.prestige) * 10).length;
@@ -3682,6 +3714,58 @@
               buyChecked({ key: 'incubatorAutoClick', lvl: num(u.level) }, money, (k) => game.buyDustItem(k))) out.push('Auto-Clic niv. ' + u.level);
         }
         return out.length ? 'Poussière : ' + out.join(', ') : '';
+      },
+      variantDust(out, money) {
+        if (game.specialIncubatorState?.unlocked !== true || !fn('buyDustItem') || S.variantDust === false) return 'inactif';
+        const sh = () => num(game.shadowDust), sy = () => num(game.shinyDust), pc = () => game.dustShopPurchaseCounts || {};
+        const buyOne = (id, have) => {
+          if (blocked('dust:' + id)) return false;
+          const d0 = have();
+          try { game.buyDustItem(id); } catch (e) {}
+          if (have() < d0) return true;
+          block('dust:' + id, 30, 240);
+          return false;
+        };
+        // a) Contribution des variantes : +1 point de taux par niveau pour chaque Pokémon Ombre / Chromatique (équipe et pension).
+        const VAR = { shadow_contribution: [sh, [2, 4, 8, 16, 32], 'Contribution Ombre'], shiny_contribution: [sy, [4, 8, 16, 32, 64], 'Contribution Chromatique'] };
+        for (const [id, [have, costs, nom]] of Object.entries(VAR)) {
+          const lv = num(pc()[id]);
+          if (lv < costs.length && have() >= costs[lv] && buyOne(id, have)) out.push(nom + ' niv. ' + (lv + 1));
+        }
+        // Chaque échange sauvegarde la partie : au plus 4 échanges par usage et par minute (pierres, essence, prisme).
+        const SHR = num(S.shadowReserve ?? 500), SYR = num(pc().shiny_contribution) >= 5 ? 20 : 130;
+        const used = {};
+        const sink = (id, have, cost, reserve) => (used[id] || 0) < 4 && have() >= cost + reserve && buyOne(id, have) && (used[id] = (used[id] || 0) + 1) > 0;
+        // b) Pierres de prestige : stock visé = besoin des objectifs + Pokémon au niveau max, au moins 20, au plus 300.
+        const all = [...(game.playerTeam || []), ...(game.pension || []), ...(game.storage || [])].filter(Boolean);
+        const readyNeed = all.filter((c) => num(c.level) >= 100 + num(c.prestige) * 10).reduce((a, c) => a + num(c.prestige) + 1, 0);
+        const stones = () => num(game.items?.prestige_stone);
+        const stoneGoal = Math.min(300, Math.max(20, stoneNeed() + stones() + readyNeed));
+        let gotS = 0;
+        while (stones() < stoneGoal && sink('shadow_dust_to_prestige_stone', sh, 3, SHR)) gotS++;
+        if (gotS) out.push(gotS + ' Pierre(s) de prestige (Ombre)');
+        // c) Prisme : 5 Chromatiques plutôt que l'achat en essence, quand la croissance en veut un.
+        const W = TASKS.growth?.st?.want || {};
+        if (W.prism && num(game.items?.prism_iv) <= 0 && sink('shiny_dust_to_prism_iv', sy, 5, SYR)) out.push('Prisme (Chromatiques)');
+        // d) Essence : de quoi payer le vœu en cours, l'Encens d'errant (Noël) et le Slot Radar +1, plus une marge.
+        const xs = game.christmasQuestState || {};
+        const birds = Object.keys(xs.progress || {}).some((k) => /^xmas_collect/.test(k) && !xs.claimed?.[k]);
+        const wantIncense = birds && num(game.items?.roamer_incense_30m) < 2;
+        const wantRadar = !(num(game.dustShopRadarSlotBonus) > 0);
+        const wantCatcher = !game.hasAutoCatcher && S.autoCatcherBuy !== false;
+        const goal = num(S.dustReserve) + num(LAB.reserve) + 30000 + num(this.st.wishCost) + (wantIncense ? 30000 : 0) + (wantCatcher ? 10000 : 0) + (wantRadar ? 1e6 : 0);
+        let gotE = 0;
+        while (money() < goal && sink('shadow_dust_to_essence', sh, 1, SHR)) gotE++;
+        if (gotE) out.push(gotE * 2500 + ' Poussière d\'Essence (Ombre)');
+        const keep = num(S.dustReserve) + num(LAB.reserve) + num(this.st.wishCost);
+        // Module Porygon-Z (accord d'Alban, 21/12) : une seule fois ; ses filtres restent ceux du jeu.
+        if (wantCatcher && money() >= 10000 && !blocked('dust:auto_catcher')) {
+          try { game.buyDustItem('auto_catcher'); } catch (e) {}
+          if (game.hasAutoCatcher) out.push('Module Porygon-Z (auto-capture)'); else block('dust:auto_catcher', 30, 240);
+        }
+        if (wantIncense && money() >= 25000 + keep && buyOne('roamer_incense_30m_shop', money)) out.push('Encens d\'errant (Noël)');
+        if (wantRadar && money() >= 1e6 + keep && buyOne('radar_slot_plus', money)) out.push('Slot Radar +1');
+        return (game.hasAutoCatcher ? 'Porygon-Z ✓, ' : '') + 'Ombre ' + sh() + ', Chromatiques ' + sy() + ', Pierres ' + stones() + '/' + stoneGoal + ', essence visée ' + Math.round(goal);
       },
     },
     mastery: {
@@ -3847,6 +3931,13 @@
       run() {
         const w = this.watchdog();
         if (w) return w;
+        // 3.4.7 : vitesse de combat au maximum acheté (×2 à ×6, étages déjà battus seulement ; l'issue ne change pas).
+        if (game.towerState?.isActive && S.towerSpeedMax !== false && fn('toggleTowerCombatSpeed') && fn('getMaxTowerCombatSpeed')) {
+          const mx = num(call('getMaxTowerCombatSpeed'));
+          let k = 0;
+          while (mx > 1 && (Number(game.towerCombatSpeed) || 1) < mx && k++ < 6) call('toggleTowerCombatSpeed');
+          if (k) this.st.speed = 'vitesse ×' + (Number(game.towerCombatSpeed) || 1) + ' / ×' + mx;
+        }
         const fin = this.closeRun();
         if (fin) { this.st.lastEnd = fin; return fin; }
         if (!uf().towerTab || busy()) return;
