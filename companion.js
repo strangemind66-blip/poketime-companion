@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.4
+// @version      3.4.5
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.4';
+  const VERSION = '3.4.5';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2053,6 +2053,9 @@
   function bestTeam(id, filter = () => true) {
     const L = BR().arena?.[id], bb = bestRef(L);
     if (!bb || fl(bb.frac) < 0.3) return null;
+    // Les deux derniers essais avec cette équipe (même tête) ont fait moins de la moitié de son score : on alterne avec l'équipe du modèle.
+    const h2 = (L.hist || []).slice(-2);
+    if (h2.length === 2 && h2.every((h) => !h.won && (h.uids || [])[0] === (bb.uids || [])[0] && fl(h.frac) < 0.5 * fl(bb.frac))) return null;
     const byUid = new Map(mineAll().map((c) => [c.uid, c]));
     const out = (bb.uids || []).map((u) => byUid.get(u)).filter((c) => c && filter(c));
     return out.length >= Math.min(5, (bb.uids || []).length) ? out : null;
@@ -2159,8 +2162,9 @@
     // Essai rapproché : la meilleure équipe a déjà retiré plus de 60 % des PV adverses et la prévision atteint 75 % de l'objectif.
     // Un essai dure moins d'une minute et les résultats varient beaucoup : on retente toutes les 30 min.
     try {
-      if (!ok && !late && !x.stale && bb && fl(bb.frac) >= 0.6 && pred >= need * 0.75 && Date.now() - fl(L.last.at) > 30 * MIN) {
-        ok = true; note = '[essai rapproché : la meilleure équipe a retiré ' + Math.round(fl(bb.frac) * 100) + ' % des PV adverses, un essai toutes les 30 min] ' + note;
+      // Une défaite ne coûte rien (Alban, 21/12) et l'issue varie du tout au tout d'un essai à l'autre : on retente toutes les 10 min.
+      if (!ok && !late && !x.stale && bb && fl(bb.frac) >= 0.5 && Date.now() - fl(L.last.at) > 10 * MIN) {
+        ok = true; note = '[essai rapproché : le meilleur essai a retiré ' + Math.round(fl(bb.frac) * 100) + ' % des PV adverses, une défaite ne coûte rien : un essai toutes les 10 min] ' + note;
       }
     } catch (er) {}
     // Défi déjà décidé, pas encore lancé : on le tient 3 min (préparation de l'équipe), même si la prévision repasse juste sous le seuil.
@@ -2637,7 +2641,7 @@
       // Une zone dont toutes les espèces sont au palier max n'a plus rien à gagner au farm : si une zone plus loin est ouverte
       // et pas maîtrisée, c'est elle la frontière (zone 325 des ruines de Bonville, 21/12 : Zarbi T10, non « maîtrisée »).
       const frs = chain.filter((z) => ok(z) && farmable(z) && !mastered(z) && !leagueGated(z));
-      const fr = frs.find((z) => !tiersDone(z)) ?? frs[0];
+      const fr = frs.find((z) => !tiersDone(z));
       if (fr != null) {
         let eta = null;
         try { eta = TASKS.radar?.st?.eta; } catch (e) {}
@@ -2806,12 +2810,14 @@
       return '';
     }
     {
-      const recent = arenaLosses(a.id).filter((h) => Date.now() - h.at < 30 * MIN);
+      // Défaite sans coût : quand le meilleur essai a dépassé 50 %, la même équipe peut retenter après 10 min (au lieu de 30).
+      const winMin = fl(bestRef(BR().arena?.[a.id])?.frac) >= 0.5 ? 10 : 30;
+      const recent = arenaLosses(a.id).filter((h) => Date.now() - h.at < winMin * MIN);
       const uids = (game.playerTeam || []).filter(Boolean).map((c) => c.uid);
       const same = recent.some((h) => h.uids.length === uids.length && uids.every((u) => h.uids.includes(u)));
       if (same || recent.length >= 3) {
         block('q:' + e.id, same ? 10 : 30, 120);
-        e.done = same ? 'équipe identique à une équipe déjà battue : pas de nouvel essai' : '3 défaites en 30 min : pause, renforcement';
+        e.done = same ? 'équipe identique à une équipe déjà battue il y a moins de ' + winMin + ' min : pas de nouvel essai' : '3 défaites en ' + winMin + ' min : pause, renforcement';
         return arenaName(a) + ' : ' + e.done;
       }
     }
