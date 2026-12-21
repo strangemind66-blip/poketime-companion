@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.4.8
+// @version      3.5.0
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.4.8';
+  const VERSION = '3.5.0';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -975,6 +975,9 @@
           const sv = String(v);
           if (!DB.synEval && sv.includes('paldea_academy_spirit') && sv.includes('pokedollars_mult')) DB.synEval = v;
           if (!DB.synList && sv.includes('regionalTypesOnly===!0') && sv.includes('push({id')) DB.synList = v;
+          // 3.5.0 — Résonance : plafond de la région (game, région) et progression plafonnée d'un Pokémon (créature, game, options).
+          if (!DB.resoCap && v.length === 2 && sv.includes('fallbackCap') && sv.includes('anchorCount')) DB.resoCap = v;
+          if (!DB.resoProg && v.length === 3 && sv.includes('resonanceActive') && sv.includes('capped')) DB.resoProg = v;
           continue;
         }
         if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
@@ -1873,6 +1876,59 @@
   const regionOrder = () => Object.keys(W.REGIONS || {});
   const masterOf = (r) => call('getMasterBadgeForRegion', r);
   const regionDone = (r) => { const m = masterOf(r); return !!(m && fn('hasBadge') && game.hasBadge(m)); };
+  // ---------- Résonance régionale (3.5.0) ----------
+  // Règle du jeu : dans une région sans badge Maître (Johto et suivantes), les membres de l'équipe non natifs sont ramenés
+  // au plafond = moyenne des 6 meilleurs niveaux simulés des natifs possédés (équipe, pension, stockage).
+  // Natif = l'espèce ET la base de sa famille appartiennent à la région (numéro national).
+  const REGION_DEX = [['kanto', 151], ['johto', 251], ['hoenn', 386], ['sinnoh', 493], ['unova', 649], ['kalos', 721], ['alola', 809], ['galar', 905], ['paldea', 1025]];
+  const regionOfDexNo = (n) => { for (const [r, m] of REGION_DEX) if (n >= 1 && n <= m) return r; return null; };
+  const baseDexMemo = new Map();
+  const nativeMemo = new Map();
+  function nativeOf(name, R) {
+    // Fonction du jeu quand la Résonance est active dans R : un Pokémon fictif très haut n'est plafonné que s'il n'est pas natif.
+    if (DB.resoProg && resoRegion() === R) {
+      const k = R + '|' + name;
+      if (!nativeMemo.has(k)) { try { nativeMemo.set(k, !DB.resoProg({ name, prestige: 60, level: 1, isEnemy: false }, game, { inPlayerTeam: true })?.capped); } catch (e) { nativeMemo.set(k, null); } }
+      const v = nativeMemo.get(k);
+      if (v != null) return v;
+    }
+    const n = num(DB.dex?.[name]);
+    if (!n || regionOfDexNo(n) !== R) return false;
+    if (!baseDexMemo.has(name)) { let mn = n; try { for (const f of familyOf(name)) { const k = num(DB.dex?.[f]); if (k > 0 && k < mn) mn = k; } } catch (e) {} baseDexMemo.set(name, mn); }
+    return regionOfDexNo(baseDexMemo.get(name)) === R;
+  }
+  const simLv = (P, L) => { let s = num(L); for (let i = 0; i < num(P); i++) s += 100 + 10 * i; return s; };
+  const simToPL = (s) => { let o = Math.max(1, Math.floor(s)), t = 0; for (let g2 = 0; g2 < 200; g2++) { const r = 100 + 10 * t; if (o <= r) return { prestige: t, level: o }; o -= r; t++; } return { prestige: t, level: o }; };
+  function resoRegion() {
+    const R = curRegion();
+    if (!R || R === 'kanto') return null;
+    const m = masterOf(R);
+    return m && fn('hasBadge') && !game.hasBadge(m) ? R : null;
+  }
+  const RESO = { t: 0, R: null, v: null };
+  // Région à entraîner : celle où l'on est en Résonance, sinon la région « maison » si son badge Maître manque
+  // (pendant un détour, les natifs de la maison restent en équipe : pas de va-et-vient d'équipe).
+  function resoTarget() {
+    const R = resoRegion();
+    if (R) return R;
+    const h = BR().home;
+    if (!h || h === 'kanto') return null;
+    const m = masterOf(h);
+    return m && fn('hasBadge') && !game.hasBadge(m) ? h : null;
+  }
+  function resoState(R = resoTarget()) {
+    if (!R) return null;
+    if (RESO.R === R && Date.now() - RESO.t < 60000 && RESO.v) return RESO.v;
+    const all = [...(game.playerTeam || []), ...(game.storage || []), ...(game.pension || [])].filter((c) => c && !c.isEnemy && nativeOf(c.name, R));
+    all.sort((a, b) => simLv(b.prestige, b.level) - simLv(a.prestige, a.level));
+    const top = all.slice(0, 6);
+    let sim = top.length ? Math.floor(top.reduce((a, c) => a + simLv(c.prestige, c.level), 0) / top.length) : 1;
+    let src = 'companion';
+    if (DB.resoCap) { try { const g2 = DB.resoCap(game, R); if (g2 && num(g2.simulatedLevel) > 0) { sim = num(g2.simulatedLevel); src = 'jeu'; } } catch (e) {} }
+    const v = { R, natives: all, top, sim, cap: simToPL(sim), src };
+    RESO.t = Date.now(); RESO.R = R; RESO.v = v;
+    return v;
+  }
   // Région « maison » = celle où l'histoire avance : la première région ouverte dont le badge de Maître manque.
   function homeRegion() {
     const ord = regionOrder(), cur = curRegion();
@@ -3218,6 +3274,17 @@
         if (game.arenaState?.active || game.towerState?.isActive || game.subwayState?.isActive || game.championsTowerState?.isActive || game.dynamaxCombat?.active) return out.join(' · ');
         // Combat de rival (ou menace de la ferme) en cours : on attend. Les dresseurs d'une zone d'arène, eux, n'empêchent pas de partir.
         const gts = game.gymTrainerState;
+        if (gts?.active && !gts.isFarmThreat && game.combatState === 'waiting') {
+          const sig = (gts.trainerName || '') + '|' + (game.currentEnemy?.name || '') + '|' + num(game.currentEnemy?.currentHp);
+          const st8 = this.st || (this.st = {}), W8 = st8.w8 || (st8.w8 = { sig: '', at: 0 });
+          if (W8.sig !== sig) { W8.sig = sig; W8.at = Date.now(); }
+          else if (Date.now() - W8.at > 60000) {
+            W8.at = Date.now();
+            const z = curZone();
+            try { game.changeZone(z); } catch (e) {}
+            if (!game.gymTrainerState?.active) { const e = BR().eng; if (e && e.kind === 'rival') e.done = 'combat figé, abandonné'; return 'Combat de ' + (gts.trainerName || 'dresseur') + ' figé depuis 60 s : abandonné (zone ' + z + ' rechargée)'; }
+          }
+        } else if (this.st && this.st.w8) this.st.w8.sig = '';
         if (rivalFight() || (gts?.active && gts.isFarmThreat) || game.rivalState?.loseSpamActive) { const e = BR().eng; if (e && e.kind === 'rival' && rivalFight()) e.fighting = true; return out.join(' · '); }
         const rt = rivalToast(); if (rt) return rt;
         const d = decide(); if (d) out.push(d);
@@ -3861,20 +3928,23 @@
         const reserve = () => (col?.todo || []).filter((t) => colSet.has(t.c) && num(t.c.prestige) < 1).reduce((a, t) => a + t.stones, 0);
         const penWant = TASKS.pensionOpt?.st?.top || new Set();
         const pf = prestigeFocus();
+        // 3.5.0 — Résonance : les natifs de la région au niveau max passent en premier (chaque prestige relève le plafond).
+        const rsP = resoState();
+        const anchorSet = new Set(rsP ? rsP.natives : []);
         for (const pass of [0, 1]) for (const loc of ['team', 'pension', 'storage']) {
           const list = (loc === 'team' ? game.playerTeam : game[loc]) || [];
           for (let i = 0; i < list.length; i++) {
             const c = list[i];
             if (!c) continue;
-            const isCol = colSet.has(c), isPf = !!pf && pf.c === c;
-            if (pass === 0 && !isCol && !isPf) continue;
+            const isCol = colSet.has(c), isPf = !!pf && pf.c === c, isAnchor = anchorSet.has(c);
+            if (pass === 0 && !isCol && !isPf && !isAnchor) continue;
             const key = 'p:' + (c.uid || c.name);
             const p = num(c.prestige);
-            const allowed = isPf ? pass === 0 : isCol ? pass === 0 : (loc !== 'storage' || penWant.has(c.uid)) && stones() - reserve() - (pf ? pf.next : 0) >= p + 1;
+            const allowed = isPf || isCol || isAnchor ? pass === 0 : (loc !== 'storage' || penWant.has(c.uid)) && stones() - reserve() - (pf ? pf.next : 0) >= p + 1;
             if (allowed && num(c.level) >= 100 + p * 10 && !blocked(key) && stones() >= 1) {
               call('prestigeCreature', i, loc);
               closeCreatureModal();
-              if (num(c.prestige) > p) { out.push((c.name || 'Pokémon') + ' P' + c.prestige + (isCol ? ' (collection ' + col.name + ')' : '')); OBJ.t = 0; }
+              if (num(c.prestige) > p) { out.push((c.name || 'Pokémon') + ' P' + c.prestige + (isCol ? ' (collection ' + col.name + ')' : isAnchor ? ' (natif : plafond de Résonance)' : '')); OBJ.t = 0; RESO.t = 0; }
               else block(key, 10, 60); // fragments ou pierres insuffisants
             }
             if (pass === 1 && this.spend(c, i, loc)) out.push('jetons ' + (c.name || ''));
@@ -4352,6 +4422,15 @@
           if (rf) rf.contres.filter((x) => x.aMonter && !atMaxLevel(x.c)).slice(0, 3).reverse().forEach((x) => picks.unshift(x.c)); // renforcement : les contres montent en équipe
           const mset = new Set(missionTeam());
           picks.unshift(...mset);
+          // 3.5.0 — Résonance : les natifs pas encore au niveau max s'entraînent dans les places hors combat
+          // (le plafond de toute l'équipe en arène, Ligue et dresseurs suit leurs niveaux simulés).
+          const rs = resoState();
+          if (rs) {
+            const room = Math.max(0, size - fight - picks.length);
+            const tr = rs.natives.filter((c) => !locked(c) && !atMaxLevel(c) && !picks.includes(c)).slice(0, room);
+            picks.push(...tr);
+            plan.resonance = { region: rs.R, plafond: 'P' + rs.cap.prestige + ' L' + rs.cap.level, entrainement: tr.map((c) => c.name + ' P' + num(c.prestige) + ' L' + num(c.level)) };
+          }
           for (const c of picks) {
             if (!c || locked(c) || (atMaxLevel(c) && !mset.has(c)) || objSet.has(c)) continue;
             if (!want.includes(c)) for (let k = want.length - 1; k >= fight; k--) if (!want[k].isFavorite && !questPick.has(want[k]) && !objSet.has(want[k])) { want[k] = c; break; }
@@ -5849,6 +5928,7 @@
         chargeur: (() => { try { return W.__ptLoader ? W.__ptLoader.state() : 'absent (installation directe dans Violentmonkey)'; } catch (e) { return String(e); } })(),
         sante: (() => { try { return JSON.parse(localStorage.getItem('ptCompanion.sante') || 'null'); } catch (e) { return String(e); } })(),
         cheminAventure: (() => { try { SP.t = 0; return storyPath(); } catch (e) { return String(e); } })(),
+        resonance: (() => { try { const s = resoState(); return s ? { region: s.R, plafond: 'P' + s.cap.prestige + ' L' + s.cap.level + ' (niveau simulé ' + s.sim + ')', ancres: s.top.map((c) => c.name + ' P' + num(c.prestige) + ' L' + num(c.level)), natifs: s.natives.length, enEquipe: (game.playerTeam || []).filter((c) => c && s.natives.includes(c)).map((c) => c.name + ' L' + c.level) } : null; } catch (e) { return String(e); } })(),
         bilan24h: (() => { try { return audit24(); } catch (e) { return String(e); } })(),
         laboMesures: LAB.meas || {},
         labo: (() => {
