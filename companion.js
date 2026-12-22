@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.1
+// @version      3.6.2
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.1';
+  const VERSION = '3.6.2';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -286,7 +286,9 @@
     let id;
     if (DB.arenas && fn('hasBadge')) {
       const missing = ids.filter((a) => { const d = DB.arenas[a]; return d && d.badge && !game.hasBadge(d.badge); });
-      id = missing.find((a) => call('isArenaUnlocked', a)) ?? missing[0];
+      // Ordre réel du jeu : celle dont le badge requis est déjà obtenu (Unys : Drayden 40 avant Marlon 39).
+      const reqOk = (a) => { const rb2 = DB.arenas[a]?.requiredBadge; return !rb2 || game.hasBadge(rb2); };
+      id = missing.find((a) => call('isArenaUnlocked', a)) ?? missing.find(reqOk) ?? missing[0];
     }
     else { if (!rb) return null; id = rb.got < 8 ? ids[rb.got] : undefined; }
     if (id != null) return { id, zone: zoneOf[id], e4: false };
@@ -1082,6 +1084,8 @@
           // 3.5.0 — Résonance : plafond de la région (game, région) et progression plafonnée d'un Pokémon (créature, game, options).
           if (!DB.resoCap && v.length === 2 && sv.includes('fallbackCap') && sv.includes('anchorCount')) DB.resoCap = v;
           if (!DB.resoProg && v.length === 3 && sv.includes('resonanceActive') && sv.includes('capped')) DB.resoProg = v;
+          // 3.6.2 — Battle Subway : condition du jour du wagon (fonction pure du jeu : équipe → { met, current, target, description }).
+          if (!DB.subwayCond && sv.length < 400 && sv.includes('e?.playerTeam') && sv.includes('Date.now()') && !sv.includes('loadouts') && /^function \w+\(e,t=Date\.now\(\)\)/.test(sv)) DB.subwayCond = v;
           continue;
         }
         if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
@@ -2892,6 +2896,18 @@
       const typed = n.pri === 0.5;
       add({ id: 'q:' + n.q.id, kind: 'mission', tier: typed ? 6 : 2, z: n.z, q: n.q, label: (n.q.title || 'mission') + ' (zone ' + n.z + ')', why: [typed ? 'quelques coups du bon type suffisent : détour court' : 'série en cours : zone sûre'], sig: () => String(n.sig), side: true });
     }
+    // 3.6.2 — Battle Subway : un wagon de 7 combats (stats brutes). Quête d'histoire d'Unys, puis de Kalos.
+    try {
+      if (uf().subwayTab && fn('startSubwayRun')) for (const q of game.quests || []) {
+        if (!q || !q.accepted || q.completed || q.trackingKey !== 'subway_battles_won') continue;
+        const story = String(q.id).startsWith('story_');
+        add({ id: 'subway:' + q.id, kind: 'subway', tier: story ? 9 : 2, z: curZone(), q,
+          label: 'Battle Subway : gagner un wagon de 7 combats (' + num(q.current) + '/' + Math.max(1, num(q.target) || 7) + ')',
+          why: [(story ? 'quête d\'histoire' : 'quête') + ' : 7 dresseurs à la suite avec les stats brutes (la Résonance ne s\'applique pas)',
+            'équipe choisie pour remplir la condition du jour du wagon, puis la plus puissante possible'] });
+        break;
+      }
+    } catch (er) {}
     if (!away) {
       // Zone frontière : sa maîtrise ouvre la suite.
       // Une zone dont toutes les espèces sont au palier max n'a plus rien à gagner au farm : si une zone plus loin est ouverte
@@ -2908,6 +2924,35 @@
             ...(elTxt ? ['le jeu exige aussi ' + elTxt + ' vaincu(s) dans la zone (apparition au hasard, ≈ 1 boss pour 80 victoires)'] : [])],
           sig: () => zoneSig(fr), patience: onlyElites ? 45 : 20 });
       }
+      // 3.6.2 — Résonance : arène ou Ligue bloquée seulement par la puissance au plafond (niveaux des natifs) → les natifs
+      // montent dans la zone où l'XP tombe le plus vite (victoires/h × niveau moyen des sauvages, mesurés), plutôt qu'en
+      // zone frontière lente. La frontière est remesurée au plus tard toutes les 3 h.
+      try {
+        const rsT = resoArenaState();
+        const aT = rsT && !resoBandTop(rsT) ? nextArena(regionBadgeCount(here)) : null;
+        if (aT && /Résonance/.test(String(arenaBlocker(aT) || ''))) {
+          const lvMid = (z) => { const d = DB.zones?.[z]; return d && Array.isArray(d.levelRange) ? (num(d.levelRange[0]) + num(d.levelRange[1])) / 2 : 0; };
+          const xpMin = (z, maxAgeH) => {
+            const r = ZR[z];
+            if (!r || r.ms < MIN || Date.now() - (r.at || 0) > maxAgeH * 60 * MIN || !lvMid(z)) return null;
+            const wm = r.wins / r.ms * MIN;
+            return wm > 0 && wm < 300 ? wm * lvMid(z) : null;
+          };
+          const frZ = fr != null ? fr : curZone();
+          const frV = xpMin(frZ, 3);
+          let bestT = null;
+          for (const z of chain) {
+            if (z === frZ || !ok(z) || !farmable(z) || (DB.zones?.[z]?.regionId || here) !== here) continue;
+            const v = xpMin(z, 24);
+            if (v != null && (!bestT || v > bestT.v)) bestT = { z, v };
+          }
+          if (bestT && frV != null && bestT.v >= 2.5 * frV) {
+            add({ id: 'reso-train:' + bestT.z, kind: 'entrainement', tier: 5.5, z: bestT.z, label: 'Entraîner les natifs (Résonance) en zone ' + bestT.z,
+              why: ['l\'arène / la Ligue attend seulement la puissance au plafond (' + rsT.cap.prestige + ' L' + rsT.cap.level + ') : ce sont les niveaux des natifs qui la font monter',
+                'XP ≈ ' + fmtN(bestT.v) + '/min ici contre ' + fmtN(frV) + '/min en zone ' + frZ + ' (victoires/min × niveau des sauvages, mesurés)'] });
+          }
+        }
+      } catch (er) {}
       // Farm : la zone maîtrisée qui rapporte le plus (mesuré) — à défaut, la plus avancée.
       const farms = chain.filter((z) => ok(z) && farmable(z) && (mastered(z) || leagueGated(z) || tiersDone(z)));
       if (farms.length) {
@@ -2939,7 +2984,7 @@
   }
 
   // ---------- Engagements ----------
-  const HOLD = { labo: 3, arene: 0, dresseurs: 0, histoire: 0, rival: 0, mission: 3, capture: 3, evenement: 5, region: 0, retour: 0, frontiere: 10, farm: 10, epingle: 0 };
+  const HOLD = { entrainement: 10, labo: 3, arene: 0, dresseurs: 0, histoire: 0, rival: 0, mission: 3, capture: 3, evenement: 5, region: 0, retour: 0, frontiere: 10, farm: 10, epingle: 0 };
   function journal(entry) {
     const b = BR();
     b.journal.unshift({ t: Date.now(), ...entry });
@@ -3059,7 +3104,89 @@
     if (e.kind === 'arene') return execArena(e);
     if (e.kind === 'rival') return execRival(e);
     if (e.kind === 'dresseurs') return execTrainers(e);
+    if (e.kind === 'subway') return execSubway(e);
     return goZone(e.z);
+  }
+  // 3.6.2 — Battle Subway : équipe qui remplit la condition du jour (recherche locale sur les 60 plus puissants, une espèce
+  // une fois), puis la plus puissante avec stats brutes. Sans évaluateur trouvé : l'équipe la plus puissante, le jeu dira non.
+  function subwayTeam() {
+    const pw = (c) => Number(call('calculateIndividualScore', c)) || 0;
+    const locked = (c) => (fn('isCreatureRocketLocked') && game.isCreatureRocketLocked(c)) || (fn('isUidInActiveExpeditions') && c.uid != null && game.isUidInActiveExpeditions(c.uid));
+    const by = new Map();
+    for (const c of [...(game.playerTeam || []), ...(game.storage || []), ...(game.pension || [])]) { if (!c || locked(c)) continue; const b = by.get(c.name); if (!b || pw(c) > pw(b)) by.set(c.name, c); }
+    const cands = [...by.values()].sort((a, b) => pw(b) - pw(a)).slice(0, 60);
+    const size = Math.max(1, (game.playerTeam || []).filter(Boolean).length);
+    let cur = cands.slice(0, size);
+    if (!DB.subwayCond) return { ok: cur.length > 0, team: cur, cond: null };
+    const ev = (t) => { try { const g2 = Object.create(game); Object.defineProperty(g2, 'playerTeam', { value: t, configurable: true }); return DB.subwayCond(g2) || null; } catch (e) { return null; } };
+    const dist = (r) => (!r ? 99 : r.met ? 0 : Number.isFinite(Number(r.current)) && Number.isFinite(Number(r.target)) ? Math.max(1, Math.abs(Number(r.current) - Number(r.target))) : 1);
+    const sc = (t) => t.reduce((s, c) => s + pw(c), 0);
+    let r = ev(cur), d = dist(r);
+    // 1) Atteindre la condition : meilleur échange ou retrait (équipe réduite), à égalité le plus puissant.
+    for (let pass = 0; pass < 8 && d > 0; pass++) {
+      let best = null;
+      const consider = (t) => { const r2 = ev(t), d2 = dist(r2); if (d2 < d && (!best || d2 < best.d || (d2 === best.d && sc(t) > best.s))) best = { t, r: r2, d: d2, s: sc(t) }; };
+      for (let i = 0; i < cur.length; i++) {
+        for (const c of cands) { if (cur.includes(c)) continue; const t = cur.slice(); t[i] = c; consider(t); }
+        if (cur.length > 1) consider(cur.filter((_, j) => j !== i));
+      }
+      if (!best) break;
+      cur = best.t; r = best.r; d = best.d;
+    }
+    if (d > 0) return { ok: false, team: cur, cond: r };
+    // 2) Puissance, la condition restant remplie : compléter l'équipe puis améliorer membre par membre.
+    for (let pass = 0; pass < 3; pass++) {
+      let moved = false;
+      for (const c of cands) { if (cur.length >= size) break; if (cur.includes(c)) continue; const t = [...cur, c], r2 = ev(t); if (r2 && r2.met) { cur = t; r = r2; moved = true; } }
+      for (let i = 0; i < cur.length; i++) for (const c of cands) {
+        if (cur.includes(c) || pw(c) <= pw(cur[i])) continue;
+        const t = cur.slice(); t[i] = c; const r2 = ev(t);
+        if (r2 && r2.met) { cur = t; r = r2; moved = true; }
+      }
+      if (!moved) break;
+    }
+    return { ok: true, team: cur, cond: r };
+  }
+  function applyTeamExact(t) {
+    for (const c of t) {
+      const team = game.playerTeam || [];
+      if (team.includes(c)) continue;
+      const zone = (game.storage || []).includes(c) ? 'storage' : (game.pension || []).includes(c) ? 'pension' : null;
+      if (!zone) continue;
+      const si = game[zone].indexOf(c), ti = team.findIndex((x) => x && !t.includes(x));
+      if (ti >= 0) call('swapCreatures', { src: 'team', i: ti }, { zone, i: si });
+      else if (zone === 'storage') call('moveToTeam', si);
+    }
+    for (let i = (game.playerTeam || []).length - 1; i >= 0; i--) {
+      const x = game.playerTeam[i];
+      if (x && !t.includes(x) && game.playerTeam.length > 1) call('moveToStorage', i);
+    }
+    const now = game.playerTeam || [];
+    return t.every((c) => now.includes(c));
+  }
+  function execSubway(e) {
+    const ss = game.subwayState || {};
+    if (ss.isActive) { e.launched = true; return ''; }
+    if (e.launched) {
+      const q = (game.quests || []).find((x) => x && String(x.id) === e.qid);
+      if (!q || q.completed) { e.done = 'gagné : wagon terminé'; return ''; }
+      e.done = 'wagon perdu (la quête repart à 0/7)';
+      block('q:' + e.id, 30, 120);
+      return '';
+    }
+    if (game.towerState?.isActive || game.arenaState?.active || game.gymTrainerState?.active || call('isTeamRosterEditLocked')) return '';
+    const p = subwayTeam();
+    if (!p.ok) { e.done = 'aucune équipe ne remplit la condition du jour' + (p.cond?.description ? ' (' + p.cond.description + ')' : ''); block('q:' + e.id, 60, 240); return ''; }
+    const placed = applyTeamExact(p.team);
+    call('startSubwayRun');
+    if (game.subwayState?.isActive) {
+      e.launched = true;
+      e.why = [...(e.why || []).slice(0, 2), 'condition du jour : ' + (p.cond?.label || 'inconnue') + (p.cond?.description ? ' — ' + p.cond.description : '')];
+      return 'Battle Subway lancé : ' + p.team.map((c) => pkName(c.name) + ' niv. ' + c.level).join(', ');
+    }
+    e.done = placed ? 'départ refusé par le jeu (condition du jour ou tickets)' : 'équipe du wagon pas mise en place';
+    block('q:' + e.id, 30, 240);
+    return '';
   }
   function execArena(e) {
     const a = nextArena(regionBadgeCount(curRegion()));
@@ -3440,6 +3567,12 @@
         zoneRateTick();
         const out = [];
         const lg = lossGuard(); if (lg) out.push(lg);
+        // 3.6.2 — Battle Subway : arrêt en station (4/7) → on repart (sinon la run reste figée en attente).
+        if (game.subwayState?.isActive) {
+          const e = BR().eng; if (e && e.kind === 'subway') e.launched = true;
+          if (game.subwayState.atStation && fn('continueSubwayFromStation')) { try { game.continueSubwayFromStation(); out.push('Battle Subway : station 4/7, on repart'); } catch (er) {} }
+          return out.join(' · ');
+        }
         if (game.arenaState?.active || game.towerState?.isActive || game.subwayState?.isActive || game.championsTowerState?.isActive || game.dynamaxCombat?.active) return out.join(' · ');
         // Combat de rival (ou menace de la ferme) en cours : on attend. Les dresseurs d'une zone d'arène, eux, n'empêchent pas de partir.
         const gts = game.gymTrainerState;
@@ -5962,7 +6095,7 @@
     };
   }
   // ---------- 6a. Carte de progression ----------
-  const FEATURE_TODO = { subway_battles_won: 'Métro / Maison de combat', miltank_farm_feed: 'Ferme Écrémeuh (nourrir)', miltank_farm_level: 'Ferme Écrémeuh (niveau)',
+  const FEATURE_TODO = { miltank_farm_feed: 'Ferme Écrémeuh (nourrir)', miltank_farm_level: 'Ferme Écrémeuh (niveau)',
     berry_recipe_unlocked: 'recettes de baies', berry_tree_claim: 'arbre à baies', fetiche_species_chosen: 'Pokémon fétiche', fetiche_berry_fed: 'Pokémon fétiche (baies)',
     z_ring_configured: 'Bracelet Z', dynamax_band_configured: 'Bracelet Dynamax', subway_wagon_validated: 'Coupe des champions (wagons)',
     champions_tower_cycle_completed: 'Tour des champions', academy_course_rank: 'Académie (cours)', academy_courses_min_rank: 'Académie (diplôme)' };
@@ -5973,6 +6106,7 @@
     const zTxt = z ? ' (zone ' + z + (unlocked(z) ? '' : ', pas encore ouverte : elle s\'ouvrira par la progression') + ')' : '';
     const hours = (wins, zz) => { const r = zz && zoneRate(zz); return r && r.winsH ? ' ≈ ' + (wins / r.winsH).toFixed(1) + ' h' : ''; };
     if (FEATURE_TODO[tk]) return { ok: false, txt: 'fonction de fin de jeu pas encore automatisée : ' + FEATURE_TODO[tk] + ' (sera traitée avant d\'y arriver)' };
+    if (tk === 'subway_battles_won') return { ok: true, txt: 'Battle Subway : équipe qui remplit la condition du jour, puis un wagon de 7 combats (stats brutes)' + (DB.subwayCond ? '' : ' — condition du jour non lue') };
     if (/elite_four/.test(tk)) return { ok: true, txt: 'Ligue : défi automatique quand la prévision dépasse 115 % des PV adverses' };
     switch (tk) {
       case 'bossDefeated': { const w = Math.ceil(Math.max(1, num(d.target)) / BOSS_RATE); return { ok: true, txt: 'boss en combat sauvage' + zTxt + ' : ≈ ' + w + ' victoires dans la zone' + hours(w, z) }; }
