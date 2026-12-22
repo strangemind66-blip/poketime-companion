@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.0
+// @version      3.6.1
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.0';
+  const VERSION = '3.6.1';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -331,7 +331,8 @@
       const rs = resoArenaState();
       if (!rs || regionOfZone(z) !== rs.R) return '';
       const b = BR(), last = fl((b.rpw || {})['r:' + z]), pw = resoPwNow(rs), top = resoBandTop(rs);
-      if (!last) return top ? '' : 'Résonance : rival défié au haut du palier';
+      // Pas encore de référence pour ce rival : un premier essai la donne (la défaite ne coûte rien).
+      if (!last) return '';
       return pw >= last * 1.2 || (top && pw > last * 1.02) ? '' : 'Résonance : puissance ×' + (pw / last).toFixed(2) + ' depuis le dernier essai';
     } catch (e) { return ''; }
   }
@@ -2349,7 +2350,13 @@
       const capTxt = 'plafond P' + rsF.cap.prestige + ' L' + rsF.cap.level;
       if (since < 10 * MIN) why = 'dernier essai il y a moins de 10 min';
       else if (pred != null && pred >= 1.1) { ok = true; why = 'prévision ' + Math.round(pred * 100) + ' % des PV adverses (' + capTxt + ')'; }
-      else if (!lastR) { ok = top; why = top ? 'haut du palier atteint (' + capTxt + ', 6 ancres au niveau max) : essai' : 'on attend le haut du palier (' + capTxt + ', ancres pas toutes au niveau max)'; }
+      else if (!lastR) {
+        // Pas d'essai de référence mesuré (aucun essai, ou essai d'une version précédente) : la défaite ne coûte rien,
+        // un essai toutes les 2 h au plus donne la référence qui manque.
+        const ref = since >= 2 * 60 * MIN;
+        ok = top || ref;
+        why = top ? 'haut du palier atteint (' + capTxt + ', 6 ancres au niveau max) : essai' : ref ? 'pas d\'essai de référence mesuré depuis ' + (Number.isFinite(since) ? fmtMin(since / MIN) : 'toujours') + ' (' + capTxt + ') : essai pour mesurer' : 'on attend le haut du palier ou 2 h depuis le dernier essai (' + capTxt + ')';
+      }
       else if (pw >= fl(lastR.rpw) * 1.2) { ok = true; why = 'puissance au plafond ×' + (pw / fl(lastR.rpw)).toFixed(2) + ' depuis le dernier essai (' + capTxt + ')'; }
       else if (top && pw > fl(lastR.rpw) * 1.02) { ok = true; why = 'haut du palier atteint (' + capTxt + ')'; }
       else why = 'puissance au plafond ×' + (pw / fl(lastR.rpw)).toFixed(2) + ' depuis le dernier essai (' + capTxt + ')' + (pred != null ? ', prévision ' + Math.round(pred * 100) + ' %' : '') + ' : on attend +20 % ou le haut du palier';
