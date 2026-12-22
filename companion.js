@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.4
+// @version      3.6.5
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.4';
+  const VERSION = '3.6.5';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2924,14 +2924,17 @@
             ...(elTxt ? ['le jeu exige aussi ' + elTxt + ' vaincu(s) dans la zone (apparition au hasard, ≈ 1 boss pour 80 victoires)'] : [])],
           sig: () => zoneSig(fr), patience: onlyElites ? 45 : 20 });
       }
-      // 3.6.2 — Résonance : arène ou Ligue bloquée seulement par la puissance au plafond (niveaux des natifs) → les natifs
-      // montent dans la zone où l'XP tombe le plus vite (victoires/h × niveau moyen des sauvages, mesurés), plutôt qu'en
-      // zone frontière lente. La frontière est remesurée au plus tard toutes les 3 h.
+      // 3.6.2/3.6.5 — Résonance : arène ou Ligue bloquée seulement par la puissance au plafond (niveaux des natifs) → les natifs
+      // montent dans la zone où l'XP tombe le plus vite (victoires/min × niveau moyen des sauvages, mesurés), TOUTES RÉGIONS
+      // (3.6.5 : la Fight Area de Sinnoh donne ≈ 1,8 × l'XP de la zone 409 d'Unys). La frontière est remesurée au plus tard toutes
+      // les 3 h. Bonus 1,3 aux zones pas encore maîtrisées d'une région où une quête attend une zone fermée (Sinnoh : Shaymin,
+      // Battle Zone) : l'entraînement y ouvre aussi la suite.
       try {
         const rsT = resoArenaState();
         const aT = rsT && !resoBandTop(rsT) ? nextArena(regionBadgeCount(here)) : null;
         if (aT && /Résonance/.test(String(arenaBlocker(aT) || ''))) {
-          const lvMid = (z) => { const d = DB.zones?.[z]; return d && Array.isArray(d.levelRange) ? (num(d.levelRange[0]) + num(d.levelRange[1])) / 2 : 0; };
+          const Z = (z) => DB.zones?.[z] || {};
+          const lvMid = (z) => { const d = Z(z); return Array.isArray(d.levelRange) ? (num(d.levelRange[0]) + num(d.levelRange[1])) / 2 : 0; };
           const xpMin = (z, maxAgeH) => {
             const r = ZR[z];
             if (!r || r.ms < MIN || Date.now() - (r.at || 0) > maxAgeH * 60 * MIN || !lvMid(z)) return null;
@@ -2939,27 +2942,33 @@
             return wm > 0 && wm < 300 ? wm * lvMid(z) : null;
           };
           const frZ = fr != null ? fr : curZone();
-          const frV = xpMin(frZ, 3);
+          const frV = xpMin(frZ, 3), frMul = num(Z(frZ).multiplier);
+          // Régions où une quête active attend une zone pas encore ouverte.
+          const waitR = new Set();
+          try { for (const n of captureNeeds()) { const zs = [n.zone, ...(n.allowed || [])].filter((z) => z > 0); if (zs.length && !zs.some(unlocked)) { const rg = Z(zs[0]).regionId; if (rg) waitR.add(rg); } } } catch (e) {}
+          const cand = Object.keys(DB.zones || {}).map(Number).filter((z) => z !== frZ && unlocked(z) && !blocked('z:' + z) && farmable(z) && lvMid(z) > 0 && Z(z).regionId && Z(z).regionId !== 'kanto' && (!frMul || !num(Z(z).multiplier) || num(Z(z).multiplier) <= 0.5 * frMul));
+          const bonus = (z) => (waitR.has(Z(z).regionId) && !mastered(z) ? 1.3 : 1);
           let bestT = null;
-          for (const z of chain) {
-            if (z === frZ || !ok(z) || !farmable(z) || (DB.zones?.[z]?.regionId || here) !== here) continue;
-            const v = xpMin(z, 24);
-            if (v != null && (!bestT || v > bestT.v)) bestT = { z, v };
-          }
-          // Rendements inconnus (mémoire vide, première fois) : mesurer d'abord jusqu'à 3 zones candidates.
-          const frLv = lvMid(frZ);
-          let measured = 0;
-          for (const z of chain) if (z !== frZ && ok(z) && farmable(z) && (DB.zones?.[z]?.regionId || here) === here && xpMin(z, 24) != null) measured++;
-          if (measured < 3 && frV != null && frLv) {
-            const toMeasure = chain.filter((z) => z !== frZ && ok(z) && farmable(z) && mastered(z) && (DB.zones?.[z]?.regionId || here) === here &&
-              xpMin(z, 24) == null && lvMid(z) > 0 && lvMid(z) <= 0.8 * frLv && !blocked('q:reso-mesure:' + z)).sort((a, b) => lvMid(b) - lvMid(a))[0];
-            if (toMeasure != null) add({ id: 'reso-mesure:' + toMeasure, kind: 'entrainement', tier: 5.4, z: toMeasure, label: 'Mesurer la zone ' + toMeasure + ' pour l\'entraînement des natifs (Résonance)',
-              why: ['l\'arène / la Ligue attend la puissance au plafond : on cherche la zone où l\'XP tombe le plus vite (' + measured + '/3 zones mesurées)'], patience: 5 });
+          for (const z of cand) { const v = xpMin(z, 24); if (v != null && (!bestT || v * bonus(z) > bestT.v * bonus(bestT.z))) bestT = { z, v }; }
+          // Mesures : jusqu'à 3 zones connues, puis 2 zones plus hautes que la meilleure (plus d'XP par victoire possible).
+          const measured = cand.filter((z) => xpMin(z, 24) != null).length;
+          if (frV != null) {
+            const lvRef = bestT ? lvMid(bestT.z) : 0;
+            const pool = cand.filter((z) => xpMin(z, 24) == null && !blocked('q:reso-mesure:' + z) && (measured < 3 ? true : lvMid(z) > lvRef + 3))
+              .sort((a, b) => (bonus(b) - bonus(a)) || lvMid(b) - lvMid(a));
+            if (pool.length && (measured < 3 || !BR().trainMes || BR().trainMes < 2)) {
+              const z = pool[0], rg = Z(z).regionId;
+              add({ id: 'reso-mesure:' + z, kind: 'entrainement', tier: 5.4, z, region: rg !== here ? rg : null, label: 'Mesurer la zone ' + z + ' pour l\'entraînement des natifs (Résonance)',
+                why: ['l\'arène / la Ligue attend la puissance au plafond : on cherche la zone où l\'XP tombe le plus vite (' + measured + ' zones mesurées)'], patience: 5 });
+            }
           }
           if (bestT && frV != null && bestT.v >= 2.5 * frV) {
-            add({ id: 'reso-train:' + bestT.z, kind: 'entrainement', tier: 5.5, z: bestT.z, label: 'Entraîner les natifs (Résonance) en zone ' + bestT.z,
+            const rg = Z(bestT.z).regionId;
+            const o = { id: 'reso-train:' + bestT.z, kind: 'entrainement', tier: 5.5, z: bestT.z, region: rg !== here ? rg : null, label: 'Entraîner les natifs (Résonance) en zone ' + bestT.z + (rg !== here ? ' (' + rg + ')' : ''),
               why: ['l\'arène / la Ligue attend seulement la puissance au plafond (' + rsT.cap.prestige + ' L' + rsT.cap.level + ') : ce sont les niveaux des natifs qui la font monter',
-                'XP ≈ ' + fmtN(bestT.v) + '/min ici contre ' + fmtN(frV) + '/min en zone ' + frZ + ' (victoires/min × niveau des sauvages, mesurés)'] });
+                'XP ≈ ' + fmtN(bestT.v) + '/min ici contre ' + fmtN(frV) + '/min en zone ' + frZ + ' (victoires/min × niveau des sauvages, mesurés)' + (bonus(bestT.z) > 1 ? ' ; ouvre aussi des zones attendues par une quête' : '')] };
+            add(o);
+            BR().trainOpt = { at: Date.now(), o };
           }
         }
       } catch (er) {}
@@ -2974,6 +2983,13 @@
         for (const z of farms.slice(-3)) if (z !== top && !zoneRate(z)) add({ id: 'mesure:' + z, kind: 'farm', tier: 1.1, z, label: 'Mesurer le rendement de la zone ' + z, why: ['rendement inconnu ou mesuré il y a plus de 6 h : ≈ 12 min de mesure pour farmer ensuite la zone la plus rentable'] });
         add({ id: 'farm:' + top, kind: 'farm', tier: 1, z: top, label: 'Farmer la zone ' + top, why: [r ? 'rapporte ' + fmtN(r.moneyH) + ' ₽/h et ' + Math.round(r.winsH) + ' victoires/h (mesuré)' : 'zone maîtrisée la plus avancée'] });
       }
+    } else {
+      // 3.6.5 — En détour d'entraînement dans une autre région : l'option décidée à la maison reste valable 45 min
+      // (la Résonance et l'arène se calculent dans la région maison).
+      try {
+        const T = BR().trainOpt;
+        if (T && T.o && Date.now() - T.at < 45 * MIN && (T.o.region || home) === here) add({ ...T.o, region: null });
+      } catch (er) {}
     }
     for (const q of activeQuests().filter(isRocketQ)) {
       const how = { rocket_spins: 'tours de casino', rocket_precision_gambler: 'tours gagnants au casino', rocket_staking_completed: 'sessions de staking encaissées',
