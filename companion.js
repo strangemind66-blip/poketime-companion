@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.5.0
+// @version      3.6.0
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.5.0';
+  const VERSION = '3.6.0';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -167,13 +167,98 @@
     return [tiers, num(p.bossesDefeated), num(p.epicsDefeated), num(p.trainersDefeated)].join('/');
   }
   // Blocages temporaires (zones trop dures, arènes perdues…) avec délai qui double.
-  const blocks = {};
+  // 3.5.1 : gardés dans le stockage du navigateur, pour qu'un rechargement de la page ne relance pas tout de suite un essai perdu.
+  const BLK_KEY = 'ptCompanion.blocages';
+  const blocks = (() => {
+    try {
+      const o = JSON.parse(localStorage.getItem(BLK_KEY) || '{}') || {}, now = Date.now(), r = {};
+      for (const [k, v] of Object.entries(o)) if (v && Number(v.until) > now) r[k] = { n: Math.max(0, Number(v.n) || 0), until: Number(v.until) };
+      return r;
+    } catch (e) { return {}; }
+  })();
   function block(key, baseMin, maxMin) {
     const b = blocks[key] || (blocks[key] = { n: 0, until: 0 });
     b.n++;
     const mins = Math.min(maxMin, baseMin * 2 ** (b.n - 1));
     b.until = Date.now() + mins * MIN;
+    try { const now = Date.now(), o = {}; for (const [k, v] of Object.entries(blocks)) if (v && v.until > now) o[k] = { n: v.n, until: v.until }; localStorage.setItem(BLK_KEY, JSON.stringify(o)); } catch (e) {}
     return mins;
+  }
+  // ---------- Boîte noire (3.5.1) ----------
+  // Le nom de la tâche en cours est écrit au début de chaque passage et effacé à la fin : si la page est fermée ou rechargée
+  // pendant un passage (page figée), le chargement suivant le voit. Un battement par seconde repère les gels dont la page
+  // repart seule ; les « tâches longues » du navigateur (Chrome) sont attribuées au companion ou au jeu.
+  const BB = { k: 'ptCompanion.boite', gels: [], st: {}, runs: [], longues: [], lt: { n: 0, ms: 0, comp: 0 }, beat: Date.now(), vis: true, curS: '', since: Date.now() };
+  function bbGel(o) {
+    BB.gels.unshift(o);
+    if (BB.gels.length > 20) BB.gels.length = 20;
+    try { localStorage.setItem(BB.k, JSON.stringify({ gels: BB.gels })); } catch (e) {}
+  }
+  try {
+    const o = JSON.parse(localStorage.getItem(BB.k) || 'null');
+    if (o && Array.isArray(o.gels)) BB.gels = o.gels.slice(0, 20);
+    const cur = localStorage.getItem(BB.k + '.cur') || '', beat = localStorage.getItem(BB.k + '.beat') || '';
+    const t0 = performance.timeOrigin ? Math.round(performance.timeOrigin) : Date.now();
+    const bp = beat.split('|');
+    if (cur) {
+      const cp = cur.split('|'), at = Number(cp[1]) || t0;
+      bbGel({ t: new Date(at).toISOString(), quoi: 'page précédente fermée ou rechargée PENDANT la tâche « ' + cp[0] + ' » du companion (commencée ' + Math.round((t0 - at) / 1000) + ' s avant le rechargement)', version: cp[2] || '?', source: 'companion' });
+    } else if (bp[0] !== 'ferme' && Number(bp[0]) > 0 && bp[1] === '1' && t0 - Number(bp[0]) > 15000) {
+      bbGel({ t: new Date(Number(bp[0])).toISOString(), quoi: 'page précédente sans battement pendant ' + Math.round((t0 - Number(bp[0])) / 1000) + ' s avant le rechargement, sans tâche du companion en cours', version: bp[2] || '?', source: 'jeu ou navigateur' });
+    }
+    localStorage.setItem(BB.k + '.cur', '');
+  } catch (e) {}
+  function bbRun(id, f) {
+    const a = performance.now(), prev = BB.curS;
+    BB.curS = id + '|' + Date.now() + '|' + VERSION;
+    try { localStorage.setItem(BB.k + '.cur', BB.curS); } catch (e) {}
+    try { return f(); } finally {
+      const ms = performance.now() - a;
+      BB.curS = prev;
+      try { localStorage.setItem(BB.k + '.cur', prev); } catch (e) {}
+      const s = BB.st[id] || (BB.st[id] = { n: 0, ms: 0, max: 0, lent: 0 });
+      s.n++; s.ms += ms; if (ms > s.max) s.max = ms; if (ms > 300) s.lent++;
+      if (ms > 20) { BB.runs.push({ id, a, b: a + ms }); if (BB.runs.length > 300) BB.runs.splice(0, BB.runs.length - 300); }
+    }
+  }
+  function bbInit() {
+    try {
+      if (W.PerformanceObserver && (PerformanceObserver.supportedEntryTypes || []).includes('longtask')) {
+        new PerformanceObserver((l) => {
+          for (const e of l.getEntries()) {
+            if (e.duration < 200) continue;
+            const a = e.startTime, b = a + e.duration, ids = {};
+            let comp = 0;
+            for (const r of BB.runs) { const ov = Math.min(b, r.b) - Math.max(a, r.a); if (ov > 0) { comp += ov; ids[r.id] = (ids[r.id] || 0) + Math.round(ov); } }
+            BB.lt.n++; BB.lt.ms += e.duration; BB.lt.comp += Math.min(comp, e.duration);
+            BB.longues.unshift({ t: new Date((performance.timeOrigin || 0) + a).toISOString().slice(11, 19), ms: Math.round(e.duration), companionMs: Math.round(Math.min(comp, e.duration)), taches: ids });
+            if (BB.longues.length > 30) BB.longues.length = 30;
+          }
+        }).observe({ type: 'longtask', buffered: true });
+      }
+    } catch (e) {}
+    setInterval(() => {
+      const now = Date.now(), vis = document.visibilityState !== 'hidden', gap = now - BB.beat;
+      if (gap > 5000 && vis && BB.vis) {
+        const a = performance.now() - gap, ids = {};
+        let comp = 0;
+        for (const r of BB.runs) if (r.b > a) { const ov = r.b - Math.max(a, r.a); comp += ov; ids[r.id] = (ids[r.id] || 0) + Math.round(ov); }
+        bbGel({ t: new Date(BB.beat).toISOString(), quoi: 'page figée ' + Math.round(gap / 1000) + ' s puis repartie', companionMs: ids, version: VERSION, source: comp > gap * 0.5 ? 'companion' : 'jeu ou navigateur (ou ordinateur en veille)' });
+      }
+      BB.beat = now; BB.vis = vis;
+      try { localStorage.setItem(BB.k + '.beat', now + '|' + (vis ? 1 : 0) + '|' + VERSION); } catch (e) {}
+    }, 1000);
+    W.addEventListener('pagehide', () => { try { localStorage.setItem(BB.k + '.beat', 'ferme|' + Date.now() + '|' + VERSION); } catch (e) {} });
+  }
+  function bbDiag() {
+    const taches = Object.entries(BB.st).sort((x, y) => y[1].max - x[1].max).slice(0, 15)
+      .map(([id, s]) => ({ tache: id, passages: s.n, moyMs: Math.round(s.ms / s.n * 10) / 10, maxMs: Math.round(s.max), plusDe300ms: s.lent }));
+    return {
+      depuis: new Date(BB.since).toISOString(),
+      gels: BB.gels,
+      tachesLonguesNavigateur: BB.lt.n ? { nombre: BB.lt.n, totalSec: Math.round(BB.lt.ms / 1000), partCompanionPct: Math.round(100 * BB.lt.comp / Math.max(1, BB.lt.ms)), dernieres: BB.longues.slice(0, 15) } : 'aucune de plus de 200 ms (ou navigateur sans mesure « longtask »)',
+      tachesCompanion: taches,
+    };
   }
   const blocked = (key) => (blocks[key]?.until || 0) > Date.now();
   // Ferme les fenêtres que le jeu ouvre après certaines actions (fiche Pokémon…).
@@ -240,6 +325,16 @@
   }
   // Même règle que le jeu : un rival lié à une quête d'histoire n'apparaît que pendant cette quête,
   // sinon il apparaît une fois sa zone maîtrisée (ou sous contrat Team Rocket).
+  // 3.6.0 — Rival de zone sous Résonance : on attend le haut du palier (sans essai de référence) ou +20 % de puissance au plafond.
+  function rivalResoWait(z) {
+    try {
+      const rs = resoArenaState();
+      if (!rs || regionOfZone(z) !== rs.R) return '';
+      const b = BR(), last = fl((b.rpw || {})['r:' + z]), pw = resoPwNow(rs), top = resoBandTop(rs);
+      if (!last) return top ? '' : 'Résonance : rival défié au haut du palier';
+      return pw >= last * 1.2 || (top && pw > last * 1.02) ? '' : 'Résonance : puissance ×' + (pw / last).toFixed(2) + ' depuis le dernier essai';
+    } catch (e) { return ''; }
+  }
   function rivalAvailable(z) {
     const r = rivalZone(z);
     if (!r || rivalDefeated(z)) return false;
@@ -802,6 +897,14 @@
       // doublons utiles : même espèce qu'un membre de l'équipe proche du niveau max (fragments pour le prestige, meilleurs IV)
       for (const c of game.playerTeam || []) if (c && num(c.level) >= 0.7 * (100 + num(c.prestige) * 10)) add(c.name, 'doublon pour prestige');
       for (const c of game.playerTeam || []) if (c) add(c.name, 'doublon (IV/fragments)');
+      // 3.6.0 — Résonance : natifs de la zone dont la famille a moins de 30 fragments (chaque prestige d'un natif en coûte 1 à 4).
+      try {
+        const rsC = resoState();
+        if (rsC) for (const s of r) {
+          if (!nativeOf(s, rsC.R)) continue;
+          if (num(game.shards?.[labFam(s)]) < 30) add(s, 'natif : fragments de prestige (Résonance)');
+        }
+      } catch (e) {}
     }
     return want;
   }
@@ -1108,7 +1211,7 @@
   }
   function rivalOpp() {
     const cz = curZone(), r = rivalZone(cz);
-    if (!r || rivalDefeated(cz) || blocked('r:' + cz) || blocked('q:rival_' + cz) || !Array.isArray(r.teamArchetypes)) return null;
+    if (!r || rivalDefeated(cz) || blocked('r:' + cz) || blocked('q:rival_' + cz) || !Array.isArray(r.teamArchetypes) || rivalResoWait(cz)) return null;
     let info = null;
     try { info = call('getRivalZoneInfoForCurrentZone'); } catch (e) {}
     if (!info || info.available === false) return null; // rival pas encore présent (ordre de l'histoire) : on ne prépare rien
@@ -1929,6 +2032,47 @@
     RESO.t = Date.now(); RESO.R = R; RESO.v = v;
     return v;
   }
+  // 3.6.0 — Puissance d'arène d'un Pokémon ramené au plafond (mesuré : stats ≈ (L × (1 + 0,24 P) + 13) × constante).
+  const capPw = (P, L) => num(L) * (1 + 0.24 * num(P)) + 13;
+  // Résonance active pour l'arène / la Ligue de la région où l'on est (l'arène suivante est toujours dans la région courante).
+  function resoArenaState() { const R = resoRegion(); const rs = R ? resoState(R) : null; return rs && rs.top.length >= 6 ? rs : null; }
+  function resoPwNow(rs = resoArenaState()) { return rs ? capPw(rs.cap.prestige, rs.cap.level) : 0; }
+  // Haut du palier : les 6 ancres sont au niveau max de leur prestige (le plafond ne peut plus monter sans prestige).
+  function resoBandTop(rs) { return !!rs && rs.top.length >= 6 && rs.top.every((c) => atMaxLevel(c) || (fn('isUidInActiveExpeditions') && c.uid != null && game.isUidInActiveExpeditions(c.uid)) || (fn('isCreatureRocketLocked') && game.isCreatureRocketLocked(c))); }
+  // Stats d'arène réelles (fonction du jeu), plafond compris pour les non-natifs.
+  function arenaStats(c) {
+    try {
+      const pr = DB.resoProg ? DB.resoProg(c, game, { inPlayerTeam: true }) : null;
+      if (typeof c.previewPersonalStats === 'function') return c.previewPersonalStats({ game, progress: pr && pr.capped ? pr : undefined });
+    } catch (e) {}
+    return { hp: num(c.maxHp), attack: num(c.attack), spattack: num(c.spattack), defense: num(c.defense), spdefense: num(c.spdefense), speed: num(c.speed) };
+  }
+  // Équipe d'arène sous Résonance : dégâts × endurance contre chaque adversaire (pondéré), stats d'arène réelles.
+  function resoArenaPick(opp, k, filter) {
+    const pool = [...(game.playerTeam || []), ...(game.pension || []), ...(game.storage || [])].filter((c) => c && !c.isEnemy && filter(c));
+    const best = new Map();
+    for (const c of pool) { const b = best.get(c.name); if (!b || simLv(c.prestige, c.level) > simLv(b.prestige, b.level)) best.set(c.name, c); }
+    const raw = (c) => num(c.maxHp) + num(c.attack) + num(c.spattack) + num(c.defense) + num(c.spdefense) + num(c.speed);
+    const cand = [...best.values()].sort((a, b) => raw(b) - raw(a)).slice(0, 80);
+    const list = (opp.list || []).filter((e) => e && (e.types || []).length);
+    const scoreVs = (c, S, e) => {
+      let off = 0;
+      for (const mv of movesFor(c)) {
+        const sp = mv.category === 'special';
+        const d = Number(mv.power) * (ownTypes(c).includes(String(mv.type).toLowerCase()) ? 1.5 : 1) * effMult(String(mv.type).toLowerCase(), e.types) * (sp ? S.spattack : S.attack) * moveQual(mv);
+        if (d > off) off = d;
+      }
+      let inc = 0;
+      for (const t of e.types) inc = Math.max(inc, effMult(t, ownTypes(c)));
+      const surv = num(S.hp) * (num(S.defense) + num(S.spdefense)) / 2 / Math.max(0.25, inc);
+      return off * surv * Math.sqrt(Math.max(1, num(S.speed)));
+    };
+    const rows = cand.map((c) => { const S = arenaStats(c); const v = list.map((e) => scoreVs(c, S, e)); return { c, v, tot: v.reduce((a, x, j) => a + x * (list[j].w ?? 1), 0) }; })
+      .filter((r) => r.tot > 0).sort((a, b) => b.tot - a.tot);
+    const out = rows.slice(0, k);
+    if (out.length && list.length) { let li = 0; out.forEach((r, i) => { if (r.v[0] > out[li].v[0]) li = i; }); if (li > 0) out.unshift(out.splice(li, 1)[0]); }
+    return { out: out.map((r) => r.c), perOpp: [], focus: [], changed: [], score: 0 };
+  }
   // Région « maison » = celle où l'histoire avance : la première région ouverte dont le badge de Maître manque.
   function homeRegion() {
     const ord = regionOrder(), cur = curRegion();
@@ -2057,7 +2201,8 @@
     if (!won && fl(L.lastPred) > 0 && sameLead) { const rr = Math.min(1, Math.max(0.05, fl(AM.frac) / fl(L.lastPred))); L.calib = Math.max(0.2, Math.min(1, Math.sqrt((fl(L.calib) || 1) * rr))); }
     if (won) L.calib = 1;
     L.lastPred = 0;
-    L.hist = (L.hist || []).concat([{ ours: !!AM.ours, at: Date.now(), won, uids: AM.uids || [], killer: won ? null : (AM.stale?.name || (AM.opp && AM.opp.name) || null), reached: AM.maxIdx + 1, frac: L.last.frac, stale: !!AM.stale }]).slice(-8);
+    L.hist = (L.hist || []).concat([{ ours: !!AM.ours, at: Date.now(), won, uids: AM.uids || [], killer: won ? null : (AM.stale?.name || (AM.opp && AM.opp.name) || null), reached: AM.maxIdx + 1, frac: L.last.frac, stale: !!AM.stale, rpw: (fl(L.rpw) && Date.now() - fl(L.freeRetryAt) < 30 * MIN ? fl(L.rpw) : resoPwNow()) || 0 }]).slice(-8);
+    L.last.rpw = L.hist[L.hist.length - 1].rpw;
     L.streak = won ? 0 : num(L.streak) + 1;
     if (!won && AM.ours && !AM.stale && fl(L.last.frac) > fl(bestRef(L)?.frac)) L.best = Object.assign({}, L.last, { uids: (AM.uids || []).slice() });
     FC.clear();
@@ -2193,6 +2338,23 @@
   }
   function arenaForecast(id) {
     const L = BR().arena[id];
+    // 3.6.0 — Résonance : la puissance d'arène suit le plafond (pas les stats du compte).
+    const rsF = resoArenaState();
+    if (rsF && rsF.top.length >= 6 && !(L && L.last && L.last.won)) {
+      const pw = resoPwNow(rsF), top = resoBandTop(rsF), since = L && L.last ? Date.now() - fl(L.last.at) : Infinity;
+      const H = ((L && L.hist) || []).filter((h) => h && fl(h.rpw) > 0 && !h.won);
+      const lastR = H[H.length - 1], bestR = H.filter((h) => fl(h.frac) > 0).sort((a, b) => fl(b.frac) - fl(a.frac))[0];
+      const pred = bestR ? fl(bestR.frac) * Math.pow(pw / fl(bestR.rpw), 2.5) : null;
+      let ok = false, why;
+      const capTxt = 'plafond P' + rsF.cap.prestige + ' L' + rsF.cap.level;
+      if (since < 10 * MIN) why = 'dernier essai il y a moins de 10 min';
+      else if (pred != null && pred >= 1.1) { ok = true; why = 'prévision ' + Math.round(pred * 100) + ' % des PV adverses (' + capTxt + ')'; }
+      else if (!lastR) { ok = top; why = top ? 'haut du palier atteint (' + capTxt + ', 6 ancres au niveau max) : essai' : 'on attend le haut du palier (' + capTxt + ', ancres pas toutes au niveau max)'; }
+      else if (pw >= fl(lastR.rpw) * 1.2) { ok = true; why = 'puissance au plafond ×' + (pw / fl(lastR.rpw)).toFixed(2) + ' depuis le dernier essai (' + capTxt + ')'; }
+      else if (top && pw > fl(lastR.rpw) * 1.02) { ok = true; why = 'haut du palier atteint (' + capTxt + ')'; }
+      else why = 'puissance au plafond ×' + (pw / fl(lastR.rpw)).toFixed(2) + ' depuis le dernier essai (' + capTxt + ')' + (pred != null ? ', prévision ' + Math.round(pred * 100) + ' %' : '') + ' : on attend +20 % ou le haut du palier';
+      return { ready: ok, ratio: pred != null ? pred / 1.1 : null, note: '[Résonance] ' + why };
+    }
     if (!L || !L.last || L.last.won) return { ready: true, ratio: null, note: 'premier essai' };
     // 3.4.2 : un recalage obtenu avec une autre tête d'équipe que celle du meilleur essai ne compte pas (effacé une fois).
     if (!L.m342) { L.m342 = 1; const hl = (L.hist || [])[(L.hist || []).length - 1], b0 = bestRef(L); if (b0 && hl && (hl.uids || [])[0] !== (b0.uids || [])[0]) delete L.calib; }
@@ -2648,19 +2810,19 @@
         if (capIds.has(String(q.id))) continue;
         const rz = num(q.specialParams?.requiredZone);
         const isRivalQ = q.trackingKey === 'rival_zone_defeated';
-        if (rz && !/badge|elite_four/i.test(q.trackingKey || '') && ok(rz) && !(isRivalQ && blocked('r:' + rz))) add({ id: 'q:' + q.id, kind: isRivalQ ? 'rival' : 'histoire', tier: 9, z: rz, q, label: q.title || q.id, why: ['quête d\'histoire : ' + String(q.description || q.title || '').replace('{zoneName}', 'zone ' + rz)].concat(isRivalQ ? ['défi du rival de la zone ' + rz + ' (bouton « VS » de la zone)'] : []), sig: () => String(q.progress ?? q.current) });
+        if (rz && !/badge|elite_four/i.test(q.trackingKey || '') && ok(rz) && !(isRivalQ && (blocked('r:' + rz) || rivalResoWait(rz)))) add({ id: 'q:' + q.id, kind: isRivalQ ? 'rival' : 'histoire', tier: 9, z: rz, q, label: q.title || q.id, why: ['quête d\'histoire : ' + String(q.description || q.title || '').replace('{zoneName}', 'zone ' + rz)].concat(isRivalQ ? ['défi du rival de la zone ' + rz + ' (bouton « VS » de la zone)'] : []), sig: () => String(q.progress ?? q.current) });
       }
       // Missions Rocket « guerre de territoire » : battre le rival d'une zone précise.
       for (const q of activeQuests().filter((x) => isRocketQ(x) && x.trackingKey === 'rival_zone_defeated')) {
         const rz = num(q.specialParams?.requiredZone);
         if (!rz) continue;
-        if (ok(rz) && rivalAvailable(rz) && !blocked('r:' + rz)) add({ id: 'q:' + q.id, kind: 'rival', tier: 8, z: rz, region: regionOfZone(rz), q, label: 'Mission Rocket : ' + (q.title || 'rival') + ' (zone ' + rz + ')', why: ['mission Team Rocket : battre le rival de la zone ' + rz, 'la mission Rocket suivante n\'arrive qu\'après celle-ci'] });
+        if (ok(rz) && rivalAvailable(rz) && !blocked('r:' + rz) && !rivalResoWait(rz)) add({ id: 'q:' + q.id, kind: 'rival', tier: 8, z: rz, region: regionOfZone(rz), q, label: 'Mission Rocket : ' + (q.title || 'rival') + ' (zone ' + rz + ')', why: ['mission Team Rocket : battre le rival de la zone ' + rz, 'la mission Rocket suivante n\'arrive qu\'après celle-ci'] });
         else notes.push({ k: 'rocket', txt: 'Mission Rocket « ' + (q.title || q.id) + ' » : rival de la zone ' + rz + (ok(rz) ? ' pas encore disponible' : ' (zone pas encore ouverte)') + ' — reprise automatique' });
       }
       // Rivaux de zone non battus (récompenses, parfois requis par l'histoire).
       if (DB.rivals && !game.rivalState?.disabled) for (const x of Object.values(DB.rivals)) {
         const z = Number(x && x.zoneId);
-        if (chain.includes(z) && ok(z) && rivalAvailable(z) && !blocked('r:' + z)) add({ id: 'rival:' + z, kind: 'rival', tier: 8, z, label: 'Rival ' + (x.displayName || x.rivalKey) + ' (zone ' + z + ')', why: ['rival présent et pas encore battu'] });
+        if (chain.includes(z) && ok(z) && rivalAvailable(z) && !blocked('r:' + z) && !rivalResoWait(z)) add({ id: 'rival:' + z, kind: 'rival', tier: 8, z, label: 'Rival ' + (x.displayName || x.rivalKey) + ' (zone ' + z + ')', why: ['rival présent et pas encore battu'] });
       }
       // Événement de Noël : ennemis Glace.
       const xo = objectives().xmas;
@@ -2911,7 +3073,7 @@
       const winMin = fl(bestRef(BR().arena?.[a.id])?.frac) >= 0.5 ? 10 : 30;
       const recent = arenaLosses(a.id).filter((h) => Date.now() - h.at < winMin * MIN);
       const uids = (game.playerTeam || []).filter(Boolean).map((c) => c.uid);
-      const same = recent.some((h) => h.uids.length === uids.length && uids.every((u) => h.uids.includes(u)));
+      const same = !resoArenaState() && recent.some((h) => h.uids.length === uids.length && uids.every((u) => h.uids.includes(u)));
       if (same || recent.length >= 3) {
         block('q:' + e.id, same ? 10 : 30, 120);
         e.done = same ? 'équipe identique à une équipe déjà battue il y a moins de ' + winMin + ' min : pas de nouvel essai' : '3 défaites en ' + winMin + ' min : pause, renforcement';
@@ -2922,7 +3084,7 @@
     try { const bo = TASKS.boosts?.fireAll?.(); if (bo) log('Boosts pour l\'arène : ' + bo); } catch (er) {}
     // Équipe du meilleur essai : même Pokémon en tête que ce jour-là (le modèle de match-up ne sait pas départager ici).
     {
-      const bb = bestTeam(a.id) ? bestRef(BR().arena?.[a.id]) : null, lead = bb && (bb.uids || [])[0];
+      const bb = !resoArenaState() && bestTeam(a.id) ? bestRef(BR().arena?.[a.id]) : null, lead = bb && (bb.uids || [])[0];
       const li = lead ? (game.playerTeam || []).findIndex((c) => c && String(c.uid) === String(lead)) : -1;
       if (li > 0 && fn('reorderTeam')) { try { game.reorderTeam(li, 0); } catch (er) {} }
       else if (li < 0) strongestFirst();
@@ -2930,7 +3092,7 @@
     const r = call('startArena', a.id, a.zone ?? undefined);
     if (r === false || !game.arenaState?.active) { e.done = 'refusée par le jeu'; block('q:' + e.id, 2, 10); return 'Arène ' + a.id + ' refusée par le jeu'; }
     e.launched = true;
-    try { const LL = BR().arena[a.id] || (BR().arena[a.id] = { tries: 0 }); LL.freeRetryAt = Date.now(); LL.prRaw = 0; arenaForecast(a.id); LL.lastPred = fl(LL.prRaw) || 0; } catch (er) {}
+    try { const LL = BR().arena[a.id] || (BR().arena[a.id] = { tries: 0 }); LL.rpw = resoPwNow(); LL.freeRetryAt = Date.now(); LL.prRaw = 0; arenaForecast(a.id); LL.lastPred = fl(LL.prRaw) || 0; } catch (er) {}
     return 'Défi lancé : ' + arenaName(a) + ' (équipe : ' + (game.playerTeam || []).filter(Boolean).map((c) => pkName(c.name)).join(', ') + ')';
   }
   function execRival(e) {
@@ -2949,7 +3111,7 @@
     autoSwitchHold(false);
     strongestFirst();
     call('startRivalZoneBattle', z);
-    if (rivalFight()) { e.fighting = true; return 'Rival défié en zone ' + z; }
+    if (rivalFight()) { e.fighting = true; try { const b = BR(); (b.rpw || (b.rpw = {}))['r:' + z] = resoPwNow(); } catch (er) {} return 'Rival défié en zone ' + z; }
     block('r:' + z, 2, 10);
     e.done = 'défi refusé';
     return '';
@@ -3239,7 +3401,7 @@
     POP.lastScan = Date.now();
     let r = '';
     try {
-      r = popCapture() || popNarrative() || popWindows() || popClaim() || '';
+      r = bbRun('fenetres', () => popCapture() || popNarrative() || popWindows() || popClaim() || '');
       popToasts();
     } catch (e) {
       errLog.unshift({ t: new Date().toISOString(), tache: 'fenetres', msg: String(e && e.message), stack: String(e && e.stack).slice(0, 600) });
@@ -3931,16 +4093,37 @@
         // 3.5.0 — Résonance : les natifs de la région au niveau max passent en premier (chaque prestige relève le plafond).
         const rsP = resoState();
         const anchorSet = new Set(rsP ? rsP.natives : []);
+        // 3.6.0 — Palier du plafond : un natif dont le niveau simulé max reste sous le haut du palier du plafond passe tout de suite ;
+        // les autres attendent que le palier soit épuisé (puissance d'arène maximale atteinte et défi perdu, ou aucune arène en attente).
+        const bandTopSim = rsP ? simLv(rsP.cap.prestige, 100 + 10 * num(rsP.cap.prestige)) : 0;
+        let bandDone = true;
+        if (rsP) try {
+          const a0 = nextArena(regionBadgeCount(call('getCurrentRegionId')));
+          if (a0 && a0.id != null && resoRegion() === rsP.R) {
+            const top = resoBandTop(rsP), pwP = resoPwNow(rsP), bb2 = BR();
+            if (top) { if (!bb2.bandTopAt) bb2.bandTopAt = Date.now(); } else bb2.bandTopAt = 0;
+            const LA = BR().arena?.[a0.id], hl = (LA?.hist || []).slice(-1)[0];
+            const lostHere = !!hl && !hl.won && fl(hl.rpw) > 0 && fl(hl.rpw) >= pwP * 0.98;
+            // Arène verrouillée (quête, dresseurs…) : un rival de la région perdu à cette puissance ou 45 min au haut du palier suffisent.
+            let pre = '';
+            try { pre = arenaPrereq(a0); } catch (e) {}
+            const rivalLost = Object.entries(bb2.rpw || {}).some(([k, v]) => /^r:/.test(k) && fl(v) >= pwP * 0.98 && !rivalDefeated(num(k.slice(2))) && regionOfZone(num(k.slice(2))) === rsP.R);
+            const since = bb2.bandTopAt ? Date.now() - bb2.bandTopAt : 0;
+            bandDone = top && (lostHere || (!!pre && (rivalLost || since > 45 * MIN)) || since > 90 * MIN);
+          }
+        } catch (e) {}
+        const natHold = (c) => !!rsP && rsP.top.length >= 6 && simLv(c.prestige, 100 + 10 * num(c.prestige)) >= bandTopSim && !bandDone;
+        const natReserve = rsP ? rsP.top.filter((c) => !natHold(c) && num(c.level) >= 0.9 * (100 + 10 * num(c.prestige)) && !blocked('p:' + (c.uid || c.name))).reduce((a, c) => a + num(c.prestige) + 1, 0) : 0;
         for (const pass of [0, 1]) for (const loc of ['team', 'pension', 'storage']) {
           const list = (loc === 'team' ? game.playerTeam : game[loc]) || [];
           for (let i = 0; i < list.length; i++) {
             const c = list[i];
             if (!c) continue;
-            const isCol = colSet.has(c), isPf = !!pf && pf.c === c, isAnchor = anchorSet.has(c);
+            const isCol = colSet.has(c), isPf = !!pf && pf.c === c, hold = anchorSet.has(c) && natHold(c) && !isCol && !isPf, isAnchor = anchorSet.has(c) && !hold;
             if (pass === 0 && !isCol && !isPf && !isAnchor) continue;
             const key = 'p:' + (c.uid || c.name);
             const p = num(c.prestige);
-            const allowed = isPf || isCol || isAnchor ? pass === 0 : (loc !== 'storage' || penWant.has(c.uid)) && stones() - reserve() - (pf ? pf.next : 0) >= p + 1;
+            const allowed = hold ? false : isAnchor ? pass === 0 : isPf || isCol ? pass === 0 && (isCol || !rsP || stones() - natReserve >= p + 1) : (loc !== 'storage' || penWant.has(c.uid)) && stones() - reserve() - (pf ? pf.next : 0) - natReserve >= p + 1;
             if (allowed && num(c.level) >= 100 + p * 10 && !blocked(key) && stones() >= 1) {
               call('prestigeCreature', i, loc);
               closeCreatureModal();
@@ -4349,8 +4532,9 @@
         const train = new Set();
         if (badge && badge.ready) {
           // 2a) Arène défiable : toute l'équipe = la meilleure couverture de l'équipe du champion, avec les stats actuelles.
-          const bt = bestTeam(badge.id, (c) => !locked(c));
-          const r = bt ? { out: bt.filter((c) => !want.includes(c)).slice(0, Math.max(0, size - want.length)), perOpp: [], focus: [], changed: [], score: 0 } : arenaPick(badge, size - want.length, (c) => !locked(c));
+          const rsA = resoArenaState();
+          const bt = rsA ? null : bestTeam(badge.id, (c) => !locked(c));
+          const r = rsA ? resoArenaPick(badge, size - want.length, (c) => !locked(c)) : bt ? { out: bt.filter((c) => !want.includes(c)).slice(0, Math.max(0, size - want.length)), perOpp: [], focus: [], changed: [], score: 0 } : arenaPick(badge, size - want.length, (c) => !locked(c));
           if (bt) plan.meilleurEssai = 'équipe du meilleur essai (' + Math.round(100 * fl(BR().arena[badge.id]?.best?.frac)) + ' % des PV adverses)';
           if (r.focus?.length) plan.cibleApresDefaite = r.focus.map(pkName);
           if (r.changed?.length) plan.remplacements = r.changed;
@@ -4421,16 +4605,17 @@
           const rf = renfort();
           if (rf) rf.contres.filter((x) => x.aMonter && !atMaxLevel(x.c)).slice(0, 3).reverse().forEach((x) => picks.unshift(x.c)); // renforcement : les contres montent en équipe
           const mset = new Set(missionTeam());
-          picks.unshift(...mset);
           // 3.5.0 — Résonance : les natifs pas encore au niveau max s'entraînent dans les places hors combat
           // (le plafond de toute l'équipe en arène, Ligue et dresseurs suit leurs niveaux simulés).
+          // 3.6.0 : ils passent juste après les missions, avant les autres objectifs (pilote de prestige, renforts, Pokédex).
           const rs = resoState();
           if (rs) {
-            const room = Math.max(0, size - fight - picks.length);
-            const tr = rs.natives.filter((c) => !locked(c) && !atMaxLevel(c) && !picks.includes(c)).slice(0, room);
-            picks.push(...tr);
+            const room = Math.max(0, size - fight - mset.size);
+            const tr = rs.natives.slice(0, 8).filter((c) => !locked(c) && !atMaxLevel(c) && !mset.has(c)).slice(0, room);
+            picks.unshift(...tr);
             plan.resonance = { region: rs.R, plafond: 'P' + rs.cap.prestige + ' L' + rs.cap.level, entrainement: tr.map((c) => c.name + ' P' + num(c.prestige) + ' L' + num(c.level)) };
           }
+          picks.unshift(...mset);
           for (const c of picks) {
             if (!c || locked(c) || (atMaxLevel(c) && !mset.has(c)) || objSet.has(c)) continue;
             if (!want.includes(c)) for (let k = want.length - 1; k >= fight; k--) if (!want[k].isFavorite && !questPick.has(want[k]) && !objSet.has(want[k])) { want[k] = c; break; }
@@ -5233,10 +5418,11 @@
         const keep = new Set();
         for (const c of [...(game.playerTeam || []), ...(game.pension || []), ...top, ...pool.filter((x) => num(x.prestige) > 0 || x.isFavorite)]) for (const n of familyOf(c.name)) keep.add(n);
         const prot = new Set([...(game.protectedShards || []), 'Ditto']);
+        const rsK = (() => { try { return resoState(); } catch (e) { return null; } })();
         let dust = 0;
         const out = [];
         for (const [k, v] of Object.entries(game.shards || {})) {
-          const have = num(v), reserve = keep.has(k) ? Infinity : LAB.fams.has(k) ? Math.max(60, num(S.shardKeepOther ?? 5)) : num(S.shardKeepOther ?? 5);
+          const have = num(v), reserve = keep.has(k) || (rsK && nativeOf(k, rsK.R)) ? Infinity : LAB.fams.has(k) ? Math.max(60, num(S.shardKeepOther ?? 5)) : num(S.shardKeepOther ?? 5);
           if (prot.has(k) || have <= reserve) continue;
           let rar = null;
           try { rar = game.getNaturalRarity(k); } catch (e) {}
@@ -5486,7 +5672,7 @@
       last[id] = now;
       try {
         const t0 = Date.now();
-        const r = t.run.call(t);
+        const r = bbRun(id, () => t.run.call(t));
         t.errs = 0;
         // 3.4.8 : garde-fou contre les tâches qui figent le jeu (deux passages de plus de 1,5 s d'affilée → pause 30 min).
         const dt = Date.now() - t0;
@@ -5927,6 +6113,7 @@
         objectif: 'aventure (quêtes du Prof. Chen)',
         chargeur: (() => { try { return W.__ptLoader ? W.__ptLoader.state() : 'absent (installation directe dans Violentmonkey)'; } catch (e) { return String(e); } })(),
         sante: (() => { try { return JSON.parse(localStorage.getItem('ptCompanion.sante') || 'null'); } catch (e) { return String(e); } })(),
+        boiteNoire: (() => { try { return bbDiag(); } catch (e) { return String(e); } })(),
         cheminAventure: (() => { try { SP.t = 0; return storyPath(); } catch (e) { return String(e); } })(),
         resonance: (() => { try { const s = resoState(); return s ? { region: s.R, plafond: 'P' + s.cap.prestige + ' L' + s.cap.level + ' (niveau simulé ' + s.sim + ')', ancres: s.top.map((c) => c.name + ' P' + num(c.prestige) + ' L' + num(c.level)), natifs: s.natives.length, enEquipe: (game.playerTeam || []).filter((c) => c && s.natives.includes(c)).map((c) => c.name + ' L' + c.level) } : null; } catch (e) { return String(e); } })(),
         bilan24h: (() => { try { return audit24(); } catch (e) { return String(e); } })(),
@@ -5994,7 +6181,8 @@
   for (const ev of ['pagehide', 'beforeunload']) W.addEventListener(ev, () => {
     try { if (game && S.running && S.tasks.rocketStake && game.teamRocketState?.staking?.activeSession) { game.recoverRocketStake(); game.saveGame?.(); } } catch (e) {}
   });
-  setInterval(() => { mountPanel(); tick(); if (++ticks % 2 === 0 && root && !S.collapsed) { renderHead(); if (UI.tab !== 'reglages') renderBody(); } }, 1000);
+  bbInit();
+  setInterval(() => { mountPanel(); tick(); if (++ticks % 2 === 0 && root && !S.collapsed) bbRun('panneau', () => { renderHead(); if (UI.tab !== 'reglages') renderBody(); }); }, 1000);
 
   W.PTCompanion = W.PTAutopilot = { settings: S, tasks: TASKS, db: DB, brain: () => BR(), options: () => options(true), missions: () => { missionRefresh(); return missionPlan(); }, save, diag, exportDiag, get game() { return game; }, runNow(id) { return TASKS[id].run.call(TASKS[id]); }, _labFns(F) { LAB.fn = F; } };
 })();
