@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.3
+// @version      3.6.4
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.3';
+  const VERSION = '3.6.4';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -77,7 +77,7 @@
       upgrades: true, mastery: true, cerveau: true, arenaWatch: true, towerQuickClear: false,
       prestige: true, tower: true, backup: true, autoExport: true, selfUpdate: true,
       capture: true, balls: true, evolve: true, tokenShop: true, towerShop: true, dustShop: true, ultimate: true, questActions: true, towerRelics: true, modals: true, team: true, pensionOpt: true,
-      wings: true, genetics: true, natures: true, movesets: true, heldItems: true, economy: true, ctLearning: true, radar: true, growth: true, xmasField: true, megaField: true, typedField: true, rocketStake: true, rocketBank: true, rocketCasino: true, recycler: true, martExtras: true,
+      wings: true, genetics: true, natures: true, movesets: true, heldItems: true, economy: true, ctLearning: true, radar: true, growth: true, xmasField: true, megaField: true, typedField: true, rocketStake: true, rocketBank: true, rocketCasino: true, porygon: true, recycler: true, martExtras: true,
     },
     pins: { zone: null },    // forçages du joueur (zone épinglée)
     autoExportDiagH: 2,      // export automatique du diagnostic (heures, 0 = jamais) — lu par le suivi programmé
@@ -4059,6 +4059,44 @@
           out.push(best.key + (TOWER_SHOP[best.key].feature ? '' : ' niv. ' + (best.lvl + 1)));
         }
         return out.length ? 'Tour : ' + out.join(', ') : '';
+      },
+    },
+    porygon: {
+      label: 'Module Porygon-Z : réglé pour les Pokémon rares (Master Ball au dernier essai, nouvelles espèces chromatiques, événement, vagabonds, légendaire demandé par une quête)', every: 60000,
+      st: { last: '' },
+      run() {
+        if (!game.hasAutoCatcher) return '';
+        let a = null;
+        // normalizeAutoCatcherSettings() rend une copie : on la lance pour normaliser, puis on règle l'objet du jeu lui-même.
+        try { if (fn('normalizeAutoCatcherSettings')) game.normalizeAutoCatcherSettings(); } catch (e) {}
+        a = game.autoCatcherSettings;
+        if (!a || typeof a !== 'object') return '';
+        const isLeg = (s) => /legend|myth/i.test(String(call('getNaturalRarity', s) || ''));
+        // Légendaire demandé par une quête active, dans la zone où l'on est, sans exigence d'IV (la Master Ball ne choisit pas les IV).
+        let legHere = null;
+        try {
+          const cz = curZone();
+          const n = captureNeeds().find((x) => (x.species || []).some(isLeg) && !x.filter && (!x.zone || x.zone === cz) && (x.zone === cz || (x.allowed || []).includes(cz)));
+          if (n) legHere = (n.species || []).find(isLeg);
+        } catch (e) {}
+        const want = {
+          enabled: true, catchShiny: true, catchEvent: true, catchRoamer: true, catchLegendary: true,
+          eventShinyOnly: false, roamerShinyOnly: false, legendaryShinyOnly: false,
+          minCatchChancePct: Math.max(0, Math.min(100, num(S.captureMinRate ?? 60))),
+          useMasterballActiveTargets: false,
+          useMasterballShiny: true, masterballNewShinyOnly: true,
+          useMasterballEvent: true, useMasterballRoamer: true,
+          useMasterballLegendary: !!legHere,
+          masterballLastAttemptOnly: true,
+        };
+        const changed = [];
+        for (const [k, v] of Object.entries(want)) if (a[k] !== v) { a[k] = v; changed.push(k + '=' + v); }
+        if (changed.length) { try { game.updateAutoCatcherUI?.(); game.saveGame?.(); } catch (e) {} }
+        const sig = 'MB:' + num(game.items?.masterball) + (legHere ? ' légendaire visé : ' + legHere : '');
+        this.st.report = { masterBalls: num(game.items?.masterball), legendaireVise: legHere, chanceMin: want.minCatchChancePct };
+        if (!changed.length) return '';
+        this.st.last = sig;
+        return 'Porygon-Z réglé (' + changed.join(', ') + ')' + (legHere ? ' — Master Ball autorisée pour ' + pkName(legHere) + ' (quête)' : '');
       },
     },
     dustShop: {
