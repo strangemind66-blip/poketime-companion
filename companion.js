@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.2
+// @version      3.6.3
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.2';
+  const VERSION = '3.6.3';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2898,7 +2898,7 @@
     }
     // 3.6.2 — Battle Subway : un wagon de 7 combats (stats brutes). Quête d'histoire d'Unys, puis de Kalos.
     try {
-      if (uf().subwayTab && fn('startSubwayRun')) for (const q of game.quests || []) {
+      if (uf().subwayTab && fn('startSubwayRun') && DB.subwayCond) for (const q of game.quests || []) {
         if (!q || !q.accepted || q.completed || q.trackingKey !== 'subway_battles_won') continue;
         const story = String(q.id).startsWith('story_');
         add({ id: 'subway:' + q.id, kind: 'subway', tier: story ? 9 : 2, z: curZone(), q,
@@ -2945,6 +2945,16 @@
             if (z === frZ || !ok(z) || !farmable(z) || (DB.zones?.[z]?.regionId || here) !== here) continue;
             const v = xpMin(z, 24);
             if (v != null && (!bestT || v > bestT.v)) bestT = { z, v };
+          }
+          // Rendements inconnus (mémoire vide, première fois) : mesurer d'abord jusqu'à 3 zones candidates.
+          const frLv = lvMid(frZ);
+          let measured = 0;
+          for (const z of chain) if (z !== frZ && ok(z) && farmable(z) && (DB.zones?.[z]?.regionId || here) === here && xpMin(z, 24) != null) measured++;
+          if (measured < 3 && frV != null && frLv) {
+            const toMeasure = chain.filter((z) => z !== frZ && ok(z) && farmable(z) && mastered(z) && (DB.zones?.[z]?.regionId || here) === here &&
+              xpMin(z, 24) == null && lvMid(z) > 0 && lvMid(z) <= 0.8 * frLv && !blocked('q:reso-mesure:' + z)).sort((a, b) => lvMid(b) - lvMid(a))[0];
+            if (toMeasure != null) add({ id: 'reso-mesure:' + toMeasure, kind: 'entrainement', tier: 5.4, z: toMeasure, label: 'Mesurer la zone ' + toMeasure + ' pour l\'entraînement des natifs (Résonance)',
+              why: ['l\'arène / la Ligue attend la puissance au plafond : on cherche la zone où l\'XP tombe le plus vite (' + measured + '/3 zones mesurées)'], patience: 5 });
           }
           if (bestT && frV != null && bestT.v >= 2.5 * frV) {
             add({ id: 'reso-train:' + bestT.z, kind: 'entrainement', tier: 5.5, z: bestT.z, label: 'Entraîner les natifs (Résonance) en zone ' + bestT.z,
