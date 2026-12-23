@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.5
+// @version      3.6.6
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.5';
+  const VERSION = '3.6.6';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2846,10 +2846,11 @@
     } else {
       // Si la maison n'offrait rien de mieux que ce détour (vérifié sur place il y a moins de 15 min), le retour ne le coupe pas :
       // sinon c'est un aller-retour toutes les 3 min (labo en Hoenn ↔ farm en Sinnoh, 19/12). Au-delà de 15 min : rang 6,5.
-      const hb = HOMEB.region === home && Date.now() - HOMEB.t < 15 * MIN ? HOMEB.tier : null;
+      const hbMax = String(BR().eng?.qid || '').startsWith('story_') || /^q:story_/.test(String(BR().eng?.id || '')) ? 60 : 15;
+      const hb = HOMEB.region === home && Date.now() - HOMEB.t < hbMax * MIN ? HOMEB.tier : null;
       const rt = hb == null ? 6.5 : Math.min(6.5, Math.max(1.05, hb + 0.05));
       add({ id: 'home:' + home, kind: 'retour', tier: rt, region: home, z: cz, label: 'Retour en ' + home, why: ['détour terminé, l\'histoire continue en ' + home]
-        .concat(rt < 6.5 ? ['à la maison, rien de mieux que ce détour (vérifié il y a ' + fmtMin((Date.now() - HOMEB.t) / MIN) + ') : retour à la fin du détour, ou dans 15 min au plus'] : []) });
+        .concat(rt < 6.5 ? ['à la maison, rien de mieux que ce détour (vérifié il y a ' + fmtMin((Date.now() - HOMEB.t) / MIN) + ') : retour à la fin du détour, ou dans ' + hbMax + ' min au plus'] : []) });
     }
     // Missions et captures (histoire, Team Rocket, classiques) : zone précise, éventuellement dans une autre région.
     for (const n of captureNeeds()) {
@@ -4088,20 +4089,24 @@
         a = game.autoCatcherSettings;
         if (!a || typeof a !== 'object') return '';
         const isLeg = (s) => /legend|myth/i.test(String(call('getNaturalRarity', s) || ''));
-        // Légendaire demandé par une quête active, dans la zone où l'on est, sans exigence d'IV (la Master Ball ne choisit pas les IV).
+        // Légendaire demandé par une quête active, dans la zone où l'on est. Avec exigence d'IV aussi (3.6.6) : le jeu garde la
+        // meilleure valeur de chaque stat d'une capture à l'autre, donc chaque capture rapproche du seuil.
         let legHere = null;
         try {
           const cz = curZone();
-          const n = captureNeeds().find((x) => (x.species || []).some(isLeg) && !x.filter && (!x.zone || x.zone === cz) && (x.zone === cz || (x.allowed || []).includes(cz)));
+          const n = captureNeeds().find((x) => (x.species || []).some(isLeg) && (!x.zone || x.zone === cz) && (x.zone === cz || (x.allowed || []).includes(cz)));
           if (n) legHere = (n.species || []).find(isLeg);
         } catch (e) {}
+        // Quête d'histoire de capture d'un légendaire en cours : le stock lui est réservé (événement et vagabonds : autres Balls).
+        let legStory = false;
+        try { legStory = captureNeeds().some((x) => String(x.q?.id).startsWith('story_') && (x.species || []).some(isLeg) && x.zone && unlocked(x.zone)); } catch (e) {}
         const want = {
           enabled: true, catchShiny: true, catchEvent: true, catchRoamer: true, catchLegendary: true,
           eventShinyOnly: false, roamerShinyOnly: false, legendaryShinyOnly: false,
           minCatchChancePct: Math.max(0, Math.min(100, num(S.captureMinRate ?? 60))),
           useMasterballActiveTargets: false,
           useMasterballShiny: true, masterballNewShinyOnly: true,
-          useMasterballEvent: true, useMasterballRoamer: true,
+          useMasterballEvent: !legStory, useMasterballRoamer: !legStory,
           useMasterballLegendary: !!legHere,
           masterballLastAttemptOnly: true,
         };
@@ -5815,7 +5820,11 @@
             try { game.saveGame?.({ reason: 'companion_update', immediate: true }); } catch (e) {}
             try { save(); } catch (e) {}
             log('Mise à jour : ' + VERSION + ' → ' + L.pending + ', rechargement de la page dans 3 s');
-            setTimeout(() => location.reload(), 3000);
+            setTimeout(() => {
+              // Reprise directe de la partie (clé du jeu lui-même), sans passer par l'écran de choix de sauvegarde.
+              try { sessionStorage.setItem('poketime.autoBootSlot.v1', JSON.stringify({ slotId: activeSlot(), expiresAt: Date.now() + 30000 })); } catch (e) {}
+              location.reload();
+            }, 3000);
             return 'Rechargement pour la version ' + L.pending;
           }
           return 'Version ' + L.pending + ' prête : installation au prochain moment sûr (pas de combat spécial en cours, onglet du jeu visible)';
@@ -5866,7 +5875,26 @@
   const last = {};
   const errLog = [];
   let errors = 0, errSince = Date.now();
+  const activeSlot = () => { let n = 1; try { n = Number(localStorage.getItem('creatureGameSave.activeSlot')) || 1; } catch (e) {} return n >= 1 && n <= 3 ? n : 1; };
+  // Écran « choix de sauvegarde » après un rechargement automatique : on continue la partie active si personne n'agit.
+  const BOOT = { seen: 0, done: false };
+  for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) W.addEventListener(ev, (e) => { if (e.isTrusted) BOOT.seen = Date.now(); }, true);
+  function bootContinue() {
+    if (game || BOOT.done || !S.running) return;
+    const m = document.getElementById('saveSlotBootModal');
+    if (!m || !m.classList.contains('show')) { BOOT.seen = 0; return; }
+    const nav = (() => { try { return performance.getEntriesByType('navigation')[0]?.type; } catch (e) { return ''; } })();
+    if (nav !== 'reload') return;
+    if (!BOOT.seen) { BOOT.seen = Date.now(); return; }
+    if (Date.now() - BOOT.seen < 45000) return;
+    const b = m.querySelector('.save-slot-card.is-filled[data-slot-id="' + activeSlot() + '"] [data-action="continue"]');
+    if (!b || b.disabled) return;
+    BOOT.done = true;
+    log('Écran de choix de sauvegarde après rechargement : partie de l\'emplacement ' + activeSlot() + ' reprise');
+    b.click();
+  }
   function tick() {
+    if (!game) { try { bootContinue(); } catch (e) {} }
     if (!game || !S.running) return;
     const now = Date.now();
     if (now - errSince > 60 * MIN) { errors = 0; errSince = now; } // le compteur repart à zéro chaque heure
