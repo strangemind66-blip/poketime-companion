@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.8
+// @version      3.6.9
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.8';
+  const VERSION = '3.6.9';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2025,6 +2025,13 @@
   const RESO = { t: 0, R: null, v: null };
   // Région à entraîner : celle où l'on est en Résonance, sinon la région « maison » si son badge Maître manque
   // (pendant un détour, les natifs de la maison restent en équipe : pas de va-et-vient d'équipe).
+  // Objets gardés pour nourrir Écrémeuh et pour l'arbre à baies (demandes de la ferme : quantités 1 ou 2).
+  const FARM_STOCK = { super_potion: 6, full_restore: 3, attaque_plus: 4, defense_plus: 4, pv_plus: 2, proteine: 2, calcium: 2, super_bonbon: 2, vitesse_plus: 2 };
+  function farmKeep(k) {
+    if (!FARM_STOCK[k] || !(game.badges?.maitre_unova || uf().miltankFarm)) return 0;
+    const done = game.completedStoryQuests || [];
+    return done.includes('story_kalos_miltank_pasture') ? Math.min(2, FARM_STOCK[k]) : FARM_STOCK[k];
+  }
   // Zone d'un légendaire demandé par une quête d'histoire à IV élevé, où l'on se trouve : combat dur, équipe la plus forte.
   function hardHunt() {
     try { const z = curZone(); return captureNeeds().some((x) => String(x.q?.id).startsWith('story_') && x.zone === z && num(x.q.specialParams?.minIvPercent) >= 80); } catch (e) { return false; }
@@ -3924,7 +3931,109 @@
           const t = (this._milkAt = this._milkAt || 0);
           if (Date.now() - t > 10 * 60000) { this._milkAt = Date.now(); const n = call('claimMiltankFarmMilk'); if (n) out.push(n + ' lait'); }
         }
+        for (const k of ['feed', 'berries', 'fetiche']) { try { const r = this[k](); if (r) out.push(r); } catch (e) { this.err = k + ' : ' + (e && e.message); } }
         return out.join(', ');
+      },
+      // Nourrir : XP par point de satiété (6/h), relance de la demande si l'objet manque ou rapporte trop peu.
+      feed() {
+        const st = game.miltankFarmState;
+        if (!st || !st.unlocked || !fn('feedMiltankFarm') || !fn('selectPastureMiltank')) return '';
+        const out = [], XP = { common: 1, medium: 1, rare: 2, premium: 4 }, SAT = { common: 18, medium: 25, rare: 35, premium: 50 };
+        if (!(st.pastureCreatures || []).some((c) => c && !c.isShiny) && fn('assignMiltankToPasture') && !blocked('farm:assign')) {
+          const L = (game.storage || []).map((c, i) => [c, i]).filter(([c]) => c && c.name === 'Miltank' && !c.isShiny && !c.isShadow && !c.isFavorite);
+          if (L.length >= 2) {
+            L.sort((a, b) => num(a[0].prestige) - num(b[0].prestige) || num(a[0].level) - num(b[0].level));
+            if (call('assignMiltankToPasture', 'storage', L[0][1])) out.push('Écrémeuh niv. ' + L[0][0].level + ' au pâturage'); else block('farm:assign', 30, 240);
+          }
+        }
+        const sel = st.selectedPastureUid, pend = !(game.completedStoryQuests || []).includes('story_kalos_miltank_pasture');
+        const herd = (st.pastureEntries || []).filter((e) => e && e.uid).sort((a, b) => num(b.level) - num(a.level) || num(b.xp) - num(a.xp));
+        for (const e of herd) {
+          game.selectPastureMiltank(e.uid);
+          for (let i = 0; i < 12 && !blocked('farm:talent'); i++) {
+            const rk = (t) => num(e.talentRanks?.[t]);
+            const t = rk('care') < 7 ? 'care' : rk('production') < 10 ? 'production' : 'milk_potency';
+            const had = Object.values(e.talentRanks || {}).reduce((a, b) => a + num(b), 0);
+            if (num(e.level) <= had || !call('investMiltankFarmTalent', t)) break;
+            out.push('talent ' + t);
+          }
+          for (let i = 0; i < 12; i++) {
+            const q = e.currentRequest;
+            if (!q) break;
+            const cap = 100 + 10 * (num(e.talentRanks?.care) >= 7 ? 1 : 0), room = cap - Math.floor(Number(e.satiety) || 0);
+            if (room < 18) break;
+            // Hors réserve de la ferme (objets d'évolution, tenus…) : seulement s'il en reste au moins 5 après le repas.
+            const have = num(game.items?.[q.itemKey]) >= num(q.qty) + (!FARM_STOCK[q.itemKey] ? 5 : q.itemKey === 'super_potion' && !pend && !(game.completedStoryQuests || []).includes('story_kalos_berry_harvest') ? 2 : 0), weak = pend && num(st.requestRerollCountToday) < 3 && XP[q.category] / SAT[q.category] < 0.05;
+            if (have && !weak) {
+              if (room < (SAT[q.category] || 50)) break;
+              const lv = num(e.level);
+              if (!call('feedMiltankFarm')) break;
+              out.push('Écrémeuh nourrie (' + q.itemKey + ')' + (num(e.level) > lv ? ', niveau ' + num(e.level) : ''));
+              continue;
+            }
+            // Relance : 5 000 ₽ doublés à chaque fois dans la journée ; jamais plus de 0,2 % de l'argent.
+            // Tant que la quête du niveau 3 est ouverte, les relances vont à la plus avancée.
+            const cost = pend && e !== herd[0] ? Infinity : 5000 * Math.pow(2, num(st.requestRerollCountToday));
+            if (fn('rerollMiltankFarmRequest') && cost <= 0.002 * (Number(game.pokedollars) || 0) && call('rerollMiltankFarmRequest', e.uid)) { out.push('demande relancée'); continue; }
+            if (have && room >= SAT[q.category] && call('feedMiltankFarm')) { out.push('Écrémeuh nourrie (' + q.itemKey + ')'); continue; }
+            break;
+          }
+        }
+        if (sel && sel !== st.selectedPastureUid) game.selectPastureMiltank(sel);
+        return [...new Set(out)].join(', ');
+      },
+      // Arbre à baies : chaque essai révèle, emplacement par emplacement, les objets justes. On teste une fois chaque objet à chaque place.
+      berries() {
+        const ask = (k) => activeQuests().some((q) => q.trackingKey === k);
+        if (!(uf().berryTree || ask('berry_recipe_unlocked') || ask('berry_tree_claim'))) return '';
+        const T = game.miltankFarmState?.berryTree, it = (k) => num(game.items?.[k]), out = [];
+        if (!T) return '';
+        const known = T.unlockedBerryKeys || [];
+        if (!T.pendingCombine && fn('setBerryCombineSlot') && fn('tryBerryTreeCombination') && !blocked('berry:combine')) {
+          const seen = [new Set(), new Set(), new Set()], bad = (this.badBerry = this.badBerry || new Set());
+          for (const c of T.attemptedCombinations || []) String(c).split('|').forEach((x, i) => { if (x && seen[i]) seen[i].add(x); });
+          // Objets offerts par le Professeur pour la première recette, puis ceux que l'on a en nombre.
+          const gift = known.length ? [] : ['pokeball', 'super_potion', 'vitesse_plus'];
+          const pool = Object.keys(game.items || {}).filter((k) => !bad.has(k) && !/^ct_|_berry$|masterball/.test(k) && it(k) >= 5 + farmKeep(k)).sort((a, b) => it(b) - it(a));
+          const pick = [null, null, null], used = {};
+          for (let s = 0; s < 3; s++) {
+            const L = [...(gift[s] ? [gift[s]] : []), ...gift, ...pool];
+            const k = L.find((x) => !seen[s].has(x) && !bad.has(x) && it(x) > num(used[x]));
+            if (k) { pick[s] = k; used[k] = num(used[k]) + 1; }
+          }
+          if (pick.some(Boolean)) {
+            call('clearBerryCombineDraft');
+            for (let s = 0; s < 3; s++) if (pick[s] && !call('setBerryCombineSlot', s + ':' + pick[s])) { bad.add(pick[s]); pick[s] = null; }
+            if (pick.some(Boolean)) { if (call('tryBerryTreeCombination')) out.push('essai de recette ' + pick.map((x) => x || '—').join(' + ')); else block('berry:combine', 10, 60); }
+          }
+        }
+        if (known.length && !T.activeCrop && fn('plantBerryTreeCrop') && !blocked('berry:plant')) {
+          const ok = known.filter((k) => { const R = T.revealedSlotsByBerry?.[k] || [], n = {}; R.forEach((x) => { n[x] = num(n[x]) + 1; }); return R.length && R.every((x) => x && it(x) >= n[x] + ((game.completedStoryQuests || []).includes('story_kalos_berry_harvest') ? farmKeep(x) : 0)); }).sort((a, b) => it(a) - it(b));
+          if (ok.length) { if (call('plantBerryTreeCrop', ok[0])) out.push(ok[0] + ' plantée'); else block('berry:plant', 5, 60); }
+        }
+        const mode = known.length >= 45 && game.feticheState?.speciesKey ? 'fetiche' : known.length >= 25 ? 'loop' : null;
+        if (mode && T.autoPlantMode !== mode && fn('setBerryAutoPlantMode') && !blocked('berry:auto')) { if (call('setBerryAutoPlantMode', mode)) out.push('replantation auto'); else block('berry:auto', 60, 480); }
+        if (fn('claimBerryTreeHarvest') && !uf().berryTree) { const n = call('claimBerryTreeHarvest'); if (n) out.push(n + ' baie(s)'); }
+        return out.join(', ');
+      },
+      // Fétiche : espèce de base capturée, non légendaire, dont la dernière évolution par niveau a les meilleures stats (choix fait une seule fois).
+      fetiche() {
+        if (!uf().fetiche || !fn('chooseFeticheSpecies')) return '';
+        if (!game.feticheState?.speciesKey) {
+          if (blocked('fetiche:choix') || !DB.evos) return '';
+          const val = (s) => { let x = s, g = 0; while (g++ < 4) { const o = evoSteps(x).find((v) => v.level != null && !v.cond && v.level <= 100); if (!o) break; x = o.to; } const b = baseStatsOf(x); return b ? [fl(b.hp) * 0.5 + fl(b.attack) + fl(b.spattack ?? b.attack) + fl(b.defense) + fl(b.spdefense ?? b.defense) + fl(b.speed), x] : [0, x]; };
+          const evolved = new Set(Object.keys(DB.evos).flatMap((s) => evoSteps(s).map((o) => o.to)));
+          const L = [...new Set(Object.values(game.pokedex || {}).filter((p) => p && p.caught && p.name).map((p) => p.name))]
+            .filter((s) => !evolved.has(s) && W.POKEMON_BASE_STATS?.[s] && !/legendary/i.test(String(call('getNaturalRarity', s) || ''))).map((s) => [s, ...val(s)]).sort((a, b) => b[1] - a[1]);
+          for (const [s, , f] of L.slice(0, 6)) if (call('chooseFeticheSpecies', s)) return 'Fétiche choisi : ' + s + (f !== s ? ' (deviendra ' + f + ')' : '');
+          block('fetiche:choix', 30, 240);
+          return '';
+        }
+        if (fn('fillFetiche') && !blocked('fetiche:repas') && Object.keys(game.items || {}).some((k) => /_berry$/.test(k) && num(game.items[k]) > 0)) {
+          if (call('fillFetiche')) return 'Fétiche nourri';
+          block('fetiche:repas', 10, 30);
+        }
+        return '';
       },
     },
     eggs: {
@@ -3981,7 +4090,7 @@
           if (n > 0 && !blocked('use:' + k)) { const n0 = n; for (let j = 0; j < n0; j++) call('useItem', k, 1); if (num(game.items?.[k]) < n0) out.push((n0 - num(game.items?.[k])) + '× ' + k); else block('use:' + k, 60, 480); }
         }
         for (const k of ['pv_plus', 'proteine', 'fer', 'calcium', 'zinc', 'carbos', 'super_bonbon', 'moomoo_milk']) {
-          const n = num(game.items?.[k]);
+          const n = num(game.items?.[k]) - farmKeep(k);
           if (n > 0 && call('useItem', k, n)) out.push(n + '× ' + k);
         }
         return out.length ? 'Utilisé : ' + out.join(', ') : '';
@@ -4011,7 +4120,7 @@
         const keep = this.reserve() ? 3 : 0;
         const out = [];
         for (const k of STAT) {
-          if (num(game.items?.[k]) <= keep || active.has(k) || active.has(statOf[k]) || blocked('boost:' + k)) continue;
+          if (num(game.items?.[k]) <= Math.max(keep, farmKeep(k)) || active.has(k) || active.has(statOf[k]) || blocked('boost:' + k)) continue;
           if (use(k)) { out.push(k); active.add(statOf[k]); } else block('boost:' + k, 2, 10);
         }
         return out.length ? 'Boost : ' + out.join(', ') : '';
@@ -6236,8 +6345,9 @@
     };
   }
   // ---------- 6a. Carte de progression ----------
-  const FEATURE_TODO = { miltank_farm_feed: 'Ferme Écrémeuh (nourrir)', miltank_farm_level: 'Ferme Écrémeuh (niveau)',
-    berry_recipe_unlocked: 'recettes de baies', berry_tree_claim: 'arbre à baies', fetiche_species_chosen: 'Pokémon fétiche', fetiche_berry_fed: 'Pokémon fétiche (baies)',
+  const FARM_AUTO = { miltank_farm_feed: 'Écrémeuh nourrie automatiquement', miltank_farm_level: 'Écrémeuh nourrie dès que possible (20 XP, ≈ 2 jours depuis l\'ouverture de la ferme)',
+    berry_recipe_unlocked: 'essais de recettes automatiques (2 min chacun)', berry_tree_claim: 'plantation et récolte automatiques', fetiche_species_chosen: 'fétiche choisi automatiquement', fetiche_berry_fed: 'fétiche nourri automatiquement' };
+  const FEATURE_TODO = {
     z_ring_configured: 'Bracelet Z', dynamax_band_configured: 'Bracelet Dynamax', subway_wagon_validated: 'Coupe des champions (wagons)',
     champions_tower_cycle_completed: 'Tour des champions', academy_course_rank: 'Académie (cours)', academy_courses_min_rank: 'Académie (diplôme)' };
   // Taux mesurés sur 105 000 victoires sauvages : boss 1,06 %, épique 2,6 %.
@@ -6246,6 +6356,7 @@
     const sp = d.specialParams || {}, tk = d.trackingKey, z = num(sp.requiredZone);
     const zTxt = z ? ' (zone ' + z + (unlocked(z) ? '' : ', pas encore ouverte : elle s\'ouvrira par la progression') + ')' : '';
     const hours = (wins, zz) => { const r = zz && zoneRate(zz); return r && r.winsH ? ' ≈ ' + (wins / r.winsH).toFixed(1) + ' h' : ''; };
+    if (FARM_AUTO[tk]) return { ok: true, txt: FARM_AUTO[tk] };
     if (FEATURE_TODO[tk]) return { ok: false, txt: 'fonction de fin de jeu pas encore automatisée : ' + FEATURE_TODO[tk] + ' (sera traitée avant d\'y arriver)' };
     if (tk === 'subway_battles_won') return { ok: true, txt: 'Battle Subway : équipe qui remplit la condition du jour, puis un wagon de 7 combats (stats brutes)' + (DB.subwayCond ? '' : ' — condition du jour non lue') };
     if (/elite_four/.test(tk)) return { ok: true, txt: 'Ligue : défi automatique quand la prévision dépasse 115 % des PV adverses' };
