@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.6
+// @version      3.6.7
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.6';
+  const VERSION = '3.6.7';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2021,6 +2021,13 @@
     if (R) return R;
     const h = BR().home;
     if (!h || h === 'kanto') return null;
+    try {
+      const z = curZone(), r = ZR[z], b = BR();
+      const wm = r && r.ms >= 2 * MIN ? r.wins / r.ms * MIN : null;
+      if (b.noTrain !== z) b.noTrain = null;
+      if (wm != null && wm < 15) b.noTrain = z; else if (wm != null && wm > 30) b.noTrain = null;
+      if (b.noTrain === z) return null;
+    } catch (e) {}
     const m = masterOf(h);
     return m && fn('hasBadge') && !game.hasBadge(m) ? h : null;
   }
@@ -2846,7 +2853,7 @@
     } else {
       // Si la maison n'offrait rien de mieux que ce détour (vérifié sur place il y a moins de 15 min), le retour ne le coupe pas :
       // sinon c'est un aller-retour toutes les 3 min (labo en Hoenn ↔ farm en Sinnoh, 19/12). Au-delà de 15 min : rang 6,5.
-      const hbMax = String(BR().eng?.qid || '').startsWith('story_') || /^q:story_/.test(String(BR().eng?.id || '')) ? 60 : 15;
+      const hbMax = /^puissance:/.test(String(BR().eng?.id || '')) || String(BR().eng?.qid || '').startsWith('story_') || /^q:story_/.test(String(BR().eng?.id || '')) ? 60 : 15;
       const hb = HOMEB.region === home && Date.now() - HOMEB.t < hbMax * MIN ? HOMEB.tier : null;
       const rt = hb == null ? 6.5 : Math.min(6.5, Math.max(1.05, hb + 0.05));
       add({ id: 'home:' + home, kind: 'retour', tier: rt, region: home, z: cz, label: 'Retour en ' + home, why: ['détour terminé, l\'histoire continue en ' + home]
@@ -2876,6 +2883,28 @@
         side: !story && !rocket, sig: n.sig != null ? () => String(n.sig) : () => String(n.q.progress ?? n.q.current) + '/' + (sp.capturedSpecies || []).length + '/' + (sp.bestCaptureAttempt?.ivPercent ?? '') + '/' + JSON.stringify(sp.captureRequirementsProgress || {}) + JSON.stringify(sp.captureRequirementsBestIv || {}),
         patience: n.mission === 'méga-évolution' ? 60 : n.quality ? 45 : 20 });
     }
+    // 3.6.7 — Légendaire à IV élevé dans une zone trop lente : gagner d'abord en puissance là où ça va vite.
+    try {
+      const n = captureNeeds().find((x) => String(x.q?.id).startsWith('story_') && num(x.q.specialParams?.minIvPercent) >= 80 && x.zone && unlocked(x.zone));
+      const r = n && ZR[n.zone];
+      const wm = r && r.ms >= 3 * MIN && Date.now() - (r.at || 0) < 180 * MIN ? r.wins / r.ms * MIN : null;
+      const seule = !storyQuests().some((q) => q !== n?.q && q.accepted && !q.completed && !/census/.test(String(q.id)) && !(num(q.specialParams?.minIvPercent) >= 80));
+      if (wm != null && wm < 15 && seule) {
+        const lv = (z) => { const d = DB.zones?.[z]; return Array.isArray(d?.levelRange) ? (num(d.levelRange[0]) + num(d.levelRange[1])) / 2 : 0; };
+        let best = null;
+        for (const k of Object.keys(ZR)) {
+          const z = Number(k), x = ZR[k], w = x && x.ms >= MIN ? x.wins / x.ms * MIN : 0;
+          if (z === n.zone || !ok(z) || !farmable(z) || w < 2 * wm || w < 25 || w > 300 || Date.now() - (x.at || 0) > 7 * 24 * 60 * MIN) continue;
+          const v = w * lv(z);
+          if (!best || v > best.v) best = { z, v, w };
+        }
+        if (best) {
+          const rg = regionOfZone(best.z);
+          add({ id: 'puissance:' + best.z, kind: 'entrainement', tier: 6.05, z: best.z, region: rg && rg !== here ? rg : null, label: 'Gagner en puissance en zone ' + best.z + ' avant ' + (n.species || []).map(pkName).join('/'),
+            why: ['zone ' + n.zone + ' trop lente (' + wm.toFixed(1) + ' victoires/min) : ici ≈ ' + best.w.toFixed(0) + '/min, le compte monte bien plus vite', 'nouvelle mesure de la zone ' + n.zone + ' toutes les 3 h, capture dès 15 victoires/min'] });
+        }
+      }
+    } catch (er) {}
     try {
       const lw = labWork();
       // Loin de la maison : enchaîner sur un détour labo dans une autre région seulement si la maison n'offrait rien de mieux
