@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.7
+// @version      3.6.8
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.7';
+  const VERSION = '3.6.8';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -1150,7 +1150,7 @@
   // Échelle des stats ennemies de la zone, déduite de l'ennemi en cours (stats réelles / stats de base de son espèce).
   let scaleMemo = null;
   function enemyScale() {
-    const e = game.currentEnemy, b = e && W.POKEMON_BASE_STATS?.[e.name];
+    const e = game.currentEnemy, b = e && baseStatsOf(e.name);
     if (e && b && !e.isBoss && !game.arenaState?.active && !game.towerState?.isActive && !game.gymTrainerState?.active) {
       const r = (k, bk = k) => fl(e[k]) / (Number(b[bk]) || 0);
       const sc = { def: r('defense'), spd: r('spdefense'), atk: r('attack'), spa: r('spattack'), hp: r('maxHp', 'hp'), spe: r('speed'), z: curZone() };
@@ -1171,7 +1171,16 @@
     }
     return oppMovesCache.get(n);
   }
-  const oppOf = (n, w, m = 1, fixed = null) => ({ n, w, m, types: speciesTypes(n), b: W.POKEMON_BASE_STATS?.[n] || null, moves: oppMoves(n, fixed) });
+  function baseStatsOf(n) {
+    const T = W.POKEMON_BASE_STATS || {};
+    if (!n) return null;
+    if (T[n]) return T[n];
+    const w = String(n).split(' ');
+    for (let k = w.length - 1; k > 0; k--) { const a = w.slice(0, k).join(' '), b = w.slice(w.length - k).join(' '); if (T[a]) return T[a]; if (T[b]) return T[b]; }
+    if (T[w.join('-')]) return T[w.join('-')];
+    return { hp: 75, attack: 75, defense: 75, spattack: 75, spdefense: 75, speed: 75 };
+  }
+  const oppOf = (n, w, m = 1, fixed = null) => ({ n, w, m, types: speciesTypes(n), b: baseStatsOf(n), moves: oppMoves(n, fixed) });
   // Adversaires par objectif : le prochain badge (arène / Conseil 4), le rival de la zone, les sauvages de la zone.
   const zoneLvl = (z) => { const zl = DB.zones?.[z]?.levelRange; return zl ? (Number(zl[0]) + Number(zl[1])) / 2 : 0; };
   // Zone de Ligue (ex. 44 « Plateau Indigo ») : sa maîtrise attend la victoire contre la Ligue, aucun farm ne l'obtient.
@@ -2016,6 +2025,10 @@
   const RESO = { t: 0, R: null, v: null };
   // Région à entraîner : celle où l'on est en Résonance, sinon la région « maison » si son badge Maître manque
   // (pendant un détour, les natifs de la maison restent en équipe : pas de va-et-vient d'équipe).
+  // Zone d'un légendaire demandé par une quête d'histoire à IV élevé, où l'on se trouve : combat dur, équipe la plus forte.
+  function hardHunt() {
+    try { const z = curZone(); return captureNeeds().some((x) => String(x.q?.id).startsWith('story_') && x.zone === z && num(x.q.specialParams?.minIvPercent) >= 80); } catch (e) { return false; }
+  }
   function resoTarget() {
     const R = resoRegion();
     if (R) return R;
@@ -2026,7 +2039,7 @@
       const wm = r && r.ms >= 2 * MIN ? r.wins / r.ms * MIN : null;
       if (b.noTrain !== z) b.noTrain = null;
       if (wm != null && wm < 15) b.noTrain = z; else if (wm != null && wm > 30) b.noTrain = null;
-      if (b.noTrain === z) return null;
+      if (b.noTrain === z || hardHunt()) return null;
     } catch (e) {}
     const m = masterOf(h);
     return m && fn('hasBadge') && !game.hasBadge(m) ? h : null;
@@ -2889,7 +2902,8 @@
       const r = n && ZR[n.zone];
       const wm = r && r.ms >= 3 * MIN && Date.now() - (r.at || 0) < 180 * MIN ? r.wins / r.ms * MIN : null;
       const seule = !storyQuests().some((q) => q !== n?.q && q.accepted && !q.completed && !/census/.test(String(q.id)) && !(num(q.specialParams?.minIvPercent) >= 80));
-      if (wm != null && wm < 15 && seule) {
+      if (n && BR().huntV !== 1) { BR().huntV = 1; delete ZR[n.zone]; }
+      if (wm != null && wm < 5 && BR().huntV === 1 && ZR[n.zone] && seule) {
         const lv = (z) => { const d = DB.zones?.[z]; return Array.isArray(d?.levelRange) ? (num(d.levelRange[0]) + num(d.levelRange[1])) / 2 : 0; };
         let best = null;
         for (const k of Object.keys(ZR)) {
@@ -2901,7 +2915,7 @@
         if (best) {
           const rg = regionOfZone(best.z);
           add({ id: 'puissance:' + best.z, kind: 'entrainement', tier: 6.05, z: best.z, region: rg && rg !== here ? rg : null, label: 'Gagner en puissance en zone ' + best.z + ' avant ' + (n.species || []).map(pkName).join('/'),
-            why: ['zone ' + n.zone + ' trop lente (' + wm.toFixed(1) + ' victoires/min) : ici ≈ ' + best.w.toFixed(0) + '/min, le compte monte bien plus vite', 'nouvelle mesure de la zone ' + n.zone + ' toutes les 3 h, capture dès 15 victoires/min'] });
+            why: ['zone ' + n.zone + ' trop lente (' + wm.toFixed(1) + ' victoires/min) : ici ≈ ' + best.w.toFixed(0) + '/min, le compte monte bien plus vite', 'nouvelle mesure de la zone ' + n.zone + ' toutes les 3 h, capture dès 5 victoires/min'] });
         }
       }
     } catch (er) {}
@@ -4832,7 +4846,9 @@
         //   évolution vers une espèce absente du Pokédex, Pokémon à monter au niveau max pour le prestige qui active
         //   un bonus de collection. En équipe, ils reçoivent l'XP partagée (20× plus qu'en pension).
         const objSet = new Set();
-        if (!(badge && badge.ready) && !rival) {
+        const hard = hardHunt();
+        if (hard) plan.combatPur = true;
+        if (!(badge && badge.ready) && !rival && !hard) {
           const ob = objectives();
           const picks = [];
           const lvUp = (ob.collection?.todo || []).filter((t) => t.need > 0).sort((a, b) => a.need - b.need)[0];
@@ -4868,8 +4884,11 @@
         let optApplied = false;
         const optOpp = badge && badge.ready ? badge : rival || zone;
         const effMemo = new Map();
+        // Chasse au légendaire : c'est lui qu'il faut battre (les autres sauvages de la zone tombent de toute façon).
+        let huntOpp = null;
+        if (hard) { const sp = captureNeeds().filter((x) => x.zone === curZone()).flatMap((x) => x.species || []); const l = zone.list.filter((e) => sp.includes(e.n)); if (l.length) huntOpp = { ctx: 'légendaire de quête', list: l }; }
         const leadBase = (c) => {
-          if (!effMemo.has(c)) effMemo.set(c, optOpp === zone ? 1 / Math.max(1e-12, farmCost(c, zone)) : Math.exp(matchScore(c, optOpp)));
+          if (!effMemo.has(c)) effMemo.set(c, optOpp === zone ? 1 / Math.max(1e-12, farmCost(c, huntOpp || zone)) : Math.exp(matchScore(c, optOpp)));
           return effMemo.get(c);
         };
         const synCur = synOf(team);
@@ -4882,6 +4901,7 @@
           const cat = mainCategory(best).main;
           const maitre = stackOf(members, 'maitre', over), aura = stackOf(members, 'aura', over);
           const C = bestE * r(cat) * (1 + 0.85 * maitre) * Math.sqrt(r('hp') * (r('defense') + r('spdefense')) / 2) * Math.sqrt(r('speed'));
+          if (hard) return bestE * r(cat) * (1 + 0.85 * maitre) * r('hp') * (r('defense') + r('spdefense')) / 2 * Math.sqrt(r('speed'));
           let G = 0;
           for (const [ck, ak] of KS) { let sum = 0; for (const c of members) sum += fl(c[ck]); G += sum / AS(ak) * r(ak); }
           G *= 1 + aura;
