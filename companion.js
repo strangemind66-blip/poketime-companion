@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.9
+// @version      3.6.10
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.9';
+  const VERSION = '3.6.10';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -2115,7 +2115,7 @@
     try {
       for (const q of storyQuests()) {
         const id = String(q.id), z = num(q.specialParams?.requiredZone);
-        if (!z || /census/.test(id) || num(q.specialParams?.minIvPercent) >= 80 || q.trackingKey === 'creature_captured') continue;
+        if (!z || /census/.test(id) || num(q.specialParams?.minIvPercent) >= 80 || /captur/i.test(q.trackingKey || '')) continue;
         const r = regionOfZone(z);
         if (r && open.includes(r) && (!sh || ord.indexOf(r) < ord.indexOf(sh))) sh = r;
       }
@@ -2132,6 +2132,10 @@
   }
   // Ce qui empêche le défi, dans l'ordre où le jeu le vérifie ('' = rien côté jeu).
   function arenaPrereq(a) {
+    if (!a.e4 && a.zone && unlocked(a.zone) && !call('isArenaUnlocked', a.id)) {
+      const rb = DB.arenas?.[a.id]?.requiredBadge, td = num(arenaTrainers(a.zone));
+      if (td < 10 && (!rb || call('hasBadge', rb))) return 'dresseurs de l\'arène battus ' + td + '/10';
+    }
     if (a.e4 ? !call('isEliteFourUnlocked', a.id) : !call('isArenaUnlocked', a.id)) return 'verrouillée (badge précédent ou zone à maîtriser)';
     const key = call('getArenaStoryQuestKey', a.id);
     if (key && fn('hasReachedStoryQuest') && !game.hasReachedStoryQuest(key)) return 'quête d\'histoire « ' + key + ' » pas encore atteinte';
@@ -2845,7 +2849,7 @@
       let capIds = new Set();
       try { capIds = new Set(captureNeeds().map((n) => String(n.q.id))); } catch (er) {}
       for (const q of storyQuests()) {
-        if (capIds.has(String(q.id))) continue;
+        if (capIds.has(String(q.id)) || (/captur/i.test(q.trackingKey || '') && blocked('q:' + q.id))) continue;
         const rz = num(q.specialParams?.requiredZone);
         const isRivalQ = q.trackingKey === 'rival_zone_defeated';
         if (rz && !/badge|elite_four/i.test(q.trackingKey || '') && ok(rz) && !(isRivalQ && (blocked('r:' + rz) || rivalResoWait(rz)))) add({ id: 'q:' + q.id, kind: isRivalQ ? 'rival' : 'histoire', tier: 9, z: rz, q, label: q.title || q.id, why: ['quête d\'histoire : ' + String(q.description || q.title || '').replace('{zoneName}', 'zone ' + rz)].concat(isRivalQ ? ['défi du rival de la zone ' + rz + ' (bouton « VS » de la zone)'] : []), sig: () => String(q.progress ?? q.current) });
@@ -2970,7 +2974,11 @@
         try { eta = TASKS.radar?.st?.eta; } catch (e) {}
         const el = elitesLeft(fr), onlyElites = (el.boss || el.epic) && !masteryTargets(fr).length;
         const elTxt = [el.boss ? el.boss + ' boss' : '', el.epic ? el.epic + ' épique' + (el.epic > 1 ? 's' : '') : ''].filter(Boolean).join(' et ');
-        add({ id: 'frontier:' + fr, kind: 'frontiere', tier: 5, z: fr, label: 'Maîtriser la zone ' + fr + (elTxt ? ' (reste ' + elTxt + ' à vaincre)' : ''),
+        // Région de l'histoire pas terminée : ouvrir la suite passe avant les légendaires à IV élevé (rang 6), sauf si l'arène
+        // attend seulement la puissance (Résonance) : l'entraînement et les chasses reprennent alors leur rang.
+        let mainQ = !regionDone(here);
+        try { const an = mainQ && nextArena(regionBadgeCount(here)); if (an && /Résonance|pas encore/.test(String(arenaBlocker(an) || '')) && !/pas encore atteinte/.test(String(arenaBlocker(an)))) mainQ = false; } catch (e) {}
+        add({ id: 'frontier:' + fr, kind: 'frontiere', tier: mainQ ? 6.2 : 5, z: fr, label: 'Maîtriser la zone ' + fr + (elTxt ? ' (reste ' + elTxt + ' à vaincre)' : ''),
           why: ['zone frontière : sa maîtrise ouvre les zones et l\'arène suivantes' + (eta && eta.zone === fr ? ' (≈ ' + eta.duree + ')' : ''),
             ...(elTxt ? ['le jeu exige aussi ' + elTxt + ' vaincu(s) dans la zone (apparition au hasard, ≈ 1 boss pour 80 victoires)'] : [])],
           sig: () => zoneSig(fr), patience: onlyElites ? 45 : 20 });
