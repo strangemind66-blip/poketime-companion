@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéTime Companion
 // @namespace    poketime-companion
-// @version      3.6.10
+// @version      3.6.11
 // @description  Companion de PokéTime Idle : décide avec un horizon (histoire d'abord), mesure, prévoit, explique chaque choix, et automatise le reste du jeu.
 // @match        https://poketime-idle.com/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
  * Rien n'est envoyé aux serveurs communautaires (events, votes, sync). */
 (function () {
   'use strict';
-  const VERSION = '3.6.10';
+  const VERSION = '3.6.11';
   const W = window;
   // Un seul pilote à la fois : l'ancien « Autopilot » et le Companion se bloquent mutuellement.
   if (W.__PTAutopilotLoaded || W.__PTCompanionLoaded) {
@@ -1314,6 +1314,36 @@
     const tKill = hpE / (off * spC), tDie = inc > 0 ? (num(c.maxHp) > 0 ? num(c.maxHp) : AS('hp')) / (inc * spE) : Infinity;
     return tDie >= tKill ? tKill : tKill * Math.pow(tKill / tDie, 2); // perdre = combats ratés, soins, changements
   }
+  // Par adversaire : [poids, temps pour le battre, temps pour tomber, part d'attaque et de défense dans les dégâts], aux stats du moment.
+  function farmParts(c, opp, sc = enemyScale()) {
+    const mv = movesFor(c), out = [];
+    for (const e of opp.list) {
+      if (!e.b || !sc) return null;
+      let off = 0, bm = null;
+      for (const m of mv) { const d = moveDmg(c, m, e, sc); if (d > off) { off = d; bm = m; } }
+      if (!bm) return null;
+      const sp = bm.category === 'special', A = AS(sp ? 'spattack' : 'attack'), D = fl(sp ? e.b.spdefense * sc.spd : e.b.defense * sc.def) * (e.m || 1);
+      let inc = 0, im = null;
+      const em = e.moves.length ? e.moves : e.types.map((t) => ({ type: t, power: 70, category: num(e.b.spattack) > num(e.b.attack) ? 'special' : 'physical' }));
+      for (const m of em) { const d = oppDmg(e, m, c, sc); if (d > inc) { inc = d; im = m; } }
+      const isp = im && im.category === 'special', eA = fl(isp ? e.b.spattack * sc.spa : e.b.attack * sc.atk) * (e.m || 1), aD = AS(isp ? 'spdefense' : 'defense');
+      const hpE = (Number(e.b.hp) || 50) * sc.hp * (e.m || 1), spE = Math.max(1, (Number(e.b.speed) || 50) * sc.spe * (e.m || 1));
+      out.push({ w: e.w, sp, isp, A, D, eA, aD, tk: hpE / (off * AS('speed')), td: inc > 0 ? AS('hp') / (inc * spE) : Infinity });
+    }
+    return out;
+  }
+  // Temps moyen par combat si les stats du compte étaient multipliées par r(stat).
+  function partsCost(parts, r, dmg = 1) {
+    let s = 0;
+    const ra = r('attack'), rs = r('spattack'), rd = r('defense'), rq = r('spdefense'), rh = r('hp'), rv = r('speed');
+    for (const p of parts) {
+      const a = p.sp ? rs : ra, d = p.isp ? rq : rd;
+      const tk = p.tk / (dmg * rv * a * a * (p.A + 3 * p.D + 1) / (a * p.A + 3 * p.D + 1));
+      const td = p.td * rh * (p.eA + 3 * d * p.aD + 1) / (p.eA + 3 * p.aD + 1);
+      s += p.w * tk * (1 + 4 * Math.pow(tk / td, 2)); // une victoire à bout de souffle coûte aussi (PV entamés pour la suivante)
+    }
+    return s;
+  }
   function farmCost(c, opp = zoneOpp(), sc = enemyScale()) {
     const mv = movesFor(c);
     return opp.list.reduce((a, e) => a + e.w * farmTime(c, e, sc, mv), 0);
@@ -2035,6 +2065,16 @@
   // Zone d'un légendaire demandé par une quête d'histoire à IV élevé, où l'on se trouve : combat dur, équipe la plus forte.
   function hardHunt() {
     try { const z = curZone(); return captureNeeds().some((x) => String(x.q?.id).startsWith('story_') && x.zone === z && num(x.q.specialParams?.minIvPercent) >= 80); } catch (e) { return false; }
+  }
+  // Zone sauvage lente : moins de 10 victoires/min mesurées (levé au-dessus de 20). Mémorisé par zone, sans aller-retour.
+  function hardZone() {
+    try {
+      const z = curZone(), r = ZR[z], b = BR();
+      if (call('getArenaIdForGymZone', z) != null) return false;
+      const H = b.hardZ || (b.hardZ = {}), wm = r && r.ms >= 2 * MIN ? r.wins / r.ms * MIN : null;
+      if (wm != null && wm < 10) { if (!H[z]) H[z] = Date.now(); } else if (wm != null && wm > 20) delete H[z];
+      return !!H[z];
+    } catch (e) { return false; }
   }
   function resoTarget() {
     const R = resoRegion();
@@ -4963,9 +5003,9 @@
         //   évolution vers une espèce absente du Pokédex, Pokémon à monter au niveau max pour le prestige qui active
         //   un bonus de collection. En équipe, ils reçoivent l'XP partagée (20× plus qu'en pension).
         const objSet = new Set();
-        const hard = hardHunt();
-        if (hard) plan.combatPur = true;
-        if (!(badge && badge.ready) && !rival && !hard) {
+        const hard = hardHunt(), tough = !hard && !(badge && badge.ready) && !rival && hardZone();
+        if (hard || tough) plan.combatPur = true;
+        if (!(badge && badge.ready) && !rival && !hard && !tough) {
           const ob = objectives();
           const picks = [];
           const lvUp = (ob.collection?.todo || []).filter((t) => t.need > 0).sort((a, b) => a.need - b.need)[0];
@@ -5009,16 +5049,24 @@
           return effMemo.get(c);
         };
         const synCur = synOf(team);
+        const partMemo = new Map();
+        const partsOf = (c) => { if (!partMemo.has(c)) partMemo.set(c, farmParts(c, huntOpp || zone)); return partMemo.get(c); };
         const teamScore = (members, over) => {
           const syn = synOf(members), r = (k) => (Number(syn[SYN_KEYS[k]]) || 1) / (Number(synCur[SYN_KEYS[k]]) || 1);
           const tal = (c) => (over && over.c === c ? over.t : c.passiveTalent);
           let best = null, bestE = 0;
+          if (hard || tough) {
+            // Combat pur : le meilleur combattant (celui qui mène) + un tiers du suivant (relais après un K.-O.).
+            const mt = 1 + 0.85 * stackOf(members, 'maitre', over), v = [];
+            for (const c of members) { const p = partsOf(c); if (p && p.length) v.push(1 / Math.max(1e-30, partsCost(p, r, mt * (1 + (ACTIVE_T[tal(c)] || 0))))); }
+            if (v.length) { v.sort((a, b) => b - a); return v[0] + (v[1] || 0) / 3; }
+          }
           for (const c of members) { const e = leadBase(c) * (1 + (ACTIVE_T[tal(c)] || 0)); if (e > bestE) { bestE = e; best = c; } }
           if (!best) return 0;
           const cat = mainCategory(best).main;
           const maitre = stackOf(members, 'maitre', over), aura = stackOf(members, 'aura', over);
           const C = bestE * r(cat) * (1 + 0.85 * maitre) * Math.sqrt(r('hp') * (r('defense') + r('spdefense')) / 2) * Math.sqrt(r('speed'));
-          if (hard) return bestE * r(cat) * (1 + 0.85 * maitre) * r('hp') * (r('defense') + r('spdefense')) / 2 * Math.sqrt(r('speed'));
+          if (hard || tough) return bestE * r(cat) * (1 + 0.85 * maitre) * r('hp') * (r('defense') + r('spdefense')) / 2 * Math.sqrt(r('speed'));
           let G = 0;
           for (const [ck, ak] of KS) { let sum = 0; for (const c of members) sum += fl(c[ck]); G += sum / AS(ak) * r(ak); }
           G *= 1 + aura;
@@ -5029,7 +5077,8 @@
         this.teamScore = teamScore;
         if (!((badge && badge.ready) || rival)) try {
           const locked = new Set([...want.filter((c) => c.isFavorite), ...questPick, ...objSet]);
-          let cur = want.slice(0, size);
+          // Combat pur : on part de l'équipe en place et on ne la change que pour un gain net (≥ 15 %).
+          let cur = (hard || tough) && team.filter(Boolean).length === size ? team.slice(0, size) : want.slice(0, size);
           const cands = [...bestOf.values()].sort((a, b) => g2(b) - g2(a)).slice(0, 45);
           for (const c of [...bestOf.values()]) if ((STACK[c.passiveTalent] || c.passiveTalent === 'elu') && !cands.includes(c)) cands.push(c);
           let score = teamScore(cur);
@@ -5054,7 +5103,7 @@
             synergies: DB.synList ? (() => { try { return DB.synList(cur.map((c) => ({ name: c.name, type: c.type, secondaryType: c.secondaryType })), game).map((x) => x.id); } catch (e) { return null; } })() : null,
             multiplicateurs: syn };
           // On ne bouscule l'équipe que pour un vrai gain (+3 %), pour éviter les va-et-vient.
-          if (score > start * 1.03) { want.splice(0, want.length, ...cur); optApplied = true; }
+          if (score > start * (hard || tough ? 1.15 : 1.03) || ((hard || tough) && team.filter(Boolean).length === size)) { if ((hard || tough) && score <= start * 1.15) cur = team.slice(0, size); want.splice(0, want.length, ...cur); optApplied = true; }
         } catch (e) {
           // Optimiseur en échec : on garde le choix classique (étapes 1-3) plutôt que de bloquer la tâche Équipe.
           plan.optimiseur = { erreur: String(e && e.message) };
@@ -5066,7 +5115,7 @@
             const forced = [...questPick, ...objSet, ...(xmasPick ? [xmasPick] : []), ...want.filter((c) => c.isFavorite)];
             const sNow = this.teamScore(curTeam), sNew = this.teamScore(want.slice(0, size).filter(Boolean));
             plan.stabilite = { noteActuelle: +sNow.toPrecision(4), notePlan: +sNew.toPrecision(4) };
-            if (curTeam.length === size && !forced.some((c) => !curTeam.includes(c)) && sNew <= sNow * 1.03) {
+            if (curTeam.length === size && !forced.some((c) => !curTeam.includes(c)) && sNew <= sNow * (hard || tough ? 1.15 : 1.03)) {
               want.splice(0, want.length, ...curTeam);
               plan.stabilite.decision = 'équipe actuelle conservée (le plan ne la bat pas de 3 %)';
             }
